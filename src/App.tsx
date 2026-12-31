@@ -94,6 +94,7 @@ function App() {
   const [customers, setCustomers] = useState<Customer[]>([])
   const [invoices, setInvoices] = useState<Invoice[]>([])
   const [apiState, setApiState] = useState<ApiState>('loading')
+  const [imageMaxMb, setImageMaxMb] = useState(5)
   const [authGate, setAuthGate] = useState<AuthGate>('checking')
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null)
   const [notice, setNotice] = useState('')
@@ -136,8 +137,9 @@ function App() {
         const healthResponse = await fetch('/api/health')
         if (healthResponse.status === 503) throw new Error('PostgreSQL не е достъпен. Проверете DATABASE_URL и достъпа до базата.')
         if (!healthResponse.ok) throw new Error('Сървърът не отговаря.')
-        const health = await healthResponse.json() as { configured: boolean; connected: boolean }
+        const health = await healthResponse.json() as { configured: boolean; connected: boolean; imageMaxMb?: number }
         if (!active) return
+        if (health.imageMaxMb === 3 || health.imageMaxMb === 5) setImageMaxMb(health.imageMaxMb)
         if (!health.configured) {
           setProducts(demoProducts); setCustomers(demoCustomers); setInvoices(demoInvoices)
           setApiState('demo')
@@ -233,8 +235,8 @@ function App() {
     const imageFile = fileValue instanceof File && fileValue.size > 0 ? fileValue : null
     const imageUrl = String(form.get('image_url') || '').trim()
     const removeImage = form.get('remove_image') === 'on'
-    if (imageFile && (imageFile.size > 5 * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(imageFile.type))) {
-      setModalError('Изберете PNG, JPEG или WebP изображение с размер до 5 MB.')
+    if (imageFile && (imageFile.size > imageMaxMb * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(imageFile.type))) {
+      setModalError(`Изберете PNG, JPEG или WebP изображение с размер до ${imageMaxMb} MB.`)
       return
     }
     if (apiState !== 'connected' && apiState !== 'demo') {
@@ -388,7 +390,7 @@ function App() {
         <footer className="footer"><span>© {currentYear} MARK LIGHT LTD</span><span>ERP система <i /> Всички системи работят</span></footer>
       </main>
       {modal && section === 'invoices' && <InvoiceForm products={products} customers={customers} apiState={apiState} onClose={() => setModal(false)} onSaved={(invoice) => { setInvoices((current) => [invoice, ...current]); setModal(false); setNotice(apiState === 'demo' ? 'Фактурата е създадена в демо режима.' : 'Фактурата е създадена успешно.'); if (apiState === 'connected') refreshData() }} />}
-      {modal && section !== 'invoices' && <CreateModal section={section} product={editingProduct} customer={editingCustomer} error={modalError} busy={busy} onClose={() => { setModal(false); setEditingProduct(null); setEditingCustomer(null); setModalError('') }} onSubmit={submitForm} />}
+      {modal && section !== 'invoices' && <CreateModal section={section} product={editingProduct} customer={editingCustomer} imageMaxMb={imageMaxMb} error={modalError} busy={busy} onClose={() => { setModal(false); setEditingProduct(null); setEditingCustomer(null); setModalError('') }} onSubmit={submitForm} />}
       {labelProduct && <LabelModal product={labelProduct} onClose={() => setLabelProduct(null)} />}
       {detailInvoice && (apiState === 'connected' || apiState === 'demo') && <InvoiceDetails invoice={detailInvoice} apiState={apiState} onClose={() => setDetailInvoice(null)} />}
       {paymentInvoice && <PaymentModal invoice={paymentInvoice} busy={busy} onClose={() => setPaymentInvoice(null)} onSubmit={async (amount, method) => {
@@ -563,7 +565,7 @@ function InvoicesView({ invoices, onPay, onDetails }: { invoices: Invoice[]; onP
   return <section className="panel data-panel"><div className="data-toolbar"><div><h2>Всички фактури</h2><p>Следете статуса и плащанията</p></div></div><InvoiceTable invoices={invoices} onPay={onPay} onDetails={onDetails} /></section>
 }
 
-function CreateModal({ section, product, customer, error, busy, onClose, onSubmit }: { section: Section; product: Product | null; customer: Customer | null; error: string; busy: boolean; onClose: () => void; onSubmit: (data: FormData) => void }) {
+function CreateModal({ section, product, customer, imageMaxMb, error, busy, onClose, onSubmit }: { section: Section; product: Product | null; customer: Customer | null; imageMaxMb: number; error: string; busy: boolean; onClose: () => void; onSubmit: (data: FormData) => void }) {
   const type = section === 'customers' ? 'customer' : 'product'
   const title = type === 'customer' ? customer ? 'Редактиране на клиент' : 'Нов клиент' : product ? 'Редактиране на продукт' : 'Нов продукт'
   const [previewUrl, setPreviewUrl] = useState(product?.image_url || '')
@@ -575,8 +577,8 @@ function CreateModal({ section, product, customer, error, busy, onClose, onSubmi
   function chooseFile(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.currentTarget.files?.[0]
     if (!file) return
-    if (file.size > 5 * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      setImageError('Изберете PNG, JPEG или WebP файл до 5 MB.')
+    if (file.size > imageMaxMb * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      setImageError(`Изберете PNG, JPEG или WebP файл до ${imageMaxMb} MB.`)
       event.currentTarget.value = ''
       setPreviewUrl(product?.image_url || '')
       return
@@ -626,7 +628,7 @@ function CreateModal({ section, product, customer, error, busy, onClose, onSubmi
                 setPreviewUrl(product?.image_url || '')
               }
             }} />
-            <small className="image-help">PNG, JPEG или WebP · максимум 5 MB</small>
+            <small className="image-help">PNG, JPEG или WebP · максимум {imageMaxMb} MB</small>
             {product?.image_url && <label className="remove-image-control"><input type="checkbox" name="remove_image" /> Премахни текущата снимка</label>}
             {imageError && <span className="image-error" role="alert">{imageError}</span>}
           </aside>

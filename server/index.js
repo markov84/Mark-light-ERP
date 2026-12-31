@@ -1,6 +1,7 @@
 import 'dotenv/config'
 import express from 'express'
 import pg from 'pg'
+import { createClient } from '@supabase/supabase-js'
 import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
@@ -21,6 +22,9 @@ const port = Number(process.env.PORT || 3001)
 const host = process.env.HOST?.trim() || '127.0.0.1'
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url))
 const productUploadDirectory = path.join(currentDirectory, 'uploads', 'products')
+const isServerless = process.env.ERP_SERVERLESS === '1'
+const imageMaxMb = isServerless ? 3 : 5
+const imageStorage = process.env.PRODUCT_IMAGE_STORAGE || 'local'
 const databaseUrl = process.env.DATABASE_URL?.trim()
 const connectionUrl = databaseUrl ? new URL(databaseUrl) : null
 connectionUrl?.searchParams.delete('sslmode')
@@ -95,13 +99,25 @@ function validImageUrl(value) {
   }
 }
 
+function publicImageUrl(productId, imageUrl) {
+  return /^(upload|storage):/.test(imageUrl || '')
+    ? `/api/products/${productId}/image?v=${encodeURIComponent(imageUrl.split(':')[1])}`
+    : imageUrl
+}
+
 function productWithPublicImage(product) {
   return {
     ...product,
-    image_url: product.image_url?.startsWith('upload:')
-      ? `/api/products/${product.id}/image?v=${encodeURIComponent(product.image_url.slice('upload:'.length))}`
-      : product.image_url,
+    image_url: publicImageUrl(product.id, product.image_url),
   }
+}
+
+function storageBucket() {
+  const url = process.env.SUPABASE_URL?.trim()
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim()
+  const bucket = process.env.SUPABASE_STORAGE_BUCKET?.trim()
+  if (!url || !key || !bucket) throw new HttpError(503, 'Хранилището за изображения не е конфигурирано.')
+  return createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } }).storage.from(bucket)
 }
 
 function uploadedImageExtension(buffer) {
@@ -115,8 +131,8 @@ function parseProductImageDataUrl(dataUrl) {
   const match = /^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl || '')
   if (!match) throw new HttpError(400, 'Поддържат се само PNG, JPEG и WebP изображения.')
   const buffer = Buffer.from(match[1], 'base64')
-  if (!buffer.length || buffer.length > 5 * 1024 * 1024 || buffer.toString('base64') !== match[1]) {
-    throw new HttpError(400, 'Размерът на изображението трябва да е до 5 MB.')
+  if (!buffer.length || buffer.length > imageMaxMb * 1024 * 1024 || buffer.toString('base64') !== match[1]) {
+    throw new HttpError(400, `Размерът на изображението трябва да е до ${imageMaxMb} MB.`)
   }
   const extension = uploadedImageExtension(buffer)
   if (!extension) throw new HttpError(400, 'Файлът не е валидно PNG, JPEG или WebP изображение.')
@@ -125,17 +141,32 @@ function parseProductImageDataUrl(dataUrl) {
 
 async function storeProductImage(dataUrl) {
   const { buffer, extension } = parseProductImageDataUrl(dataUrl)
-  await mkdir(productUploadDirectory, { recursive: true })
   const fileName = `${randomUUID()}.${extension}`
+  if (imageStorage === 'supabase') {
+    const { error } = await storageBucket().upload(fileName, buffer, {
+      contentType: extension === 'jpg' ? 'image/jpeg' : `image/${extension}`,
+    })
+    if (error) throw new Error(`Storage upload failed: ${error.message}`)
+    return `storage:${fileName}`
+  }
+  if (imageStorage !== 'local' || isServerless) {
+    throw new HttpError(503, 'Хранилището за изображения не е конфигурирано.')
+  }
+  await mkdir(productUploadDirectory, { recursive: true })
   await writeFile(path.join(productUploadDirectory, fileName), buffer, { flag: 'wx' })
   return `upload:${fileName}`
 }
 
 async function removeStoredProductImage(imageUrl) {
-  const match = /^upload:([0-9a-f-]{36}\.(?:png|jpg|webp))$/.exec(imageUrl || '')
+  const match = /^(upload|storage):([0-9a-f-]{36}\.(?:png|jpg|webp))$/.exec(imageUrl || '')
   if (!match) return
   try {
-    await unlink(path.join(productUploadDirectory, match[1]))
+    if (match[1] === 'storage') {
+      const { error } = await storageBucket().remove([match[2]])
+      if (error) throw error
+    } else {
+      await unlink(path.join(productUploadDirectory, match[2]))
+    }
   } catch (error) {
     if (error.code !== 'ENOENT') console.error('Product image cleanup failed:', error.message)
   }
@@ -224,10 +255,10 @@ app.disable('x-powered-by')
 app.use(express.json({ limit: '7mb' }))
 
 app.get('/api/health', async (_request, response) => {
-  if (!pool) return response.json({ configured: false, connected: false })
+  if (!pool) return response.json({ configured: false, connected: false, imageMaxMb })
   try {
     await pool.query('SELECT 1')
-    return response.json({ configured: true, connected: true })
+    return response.json({ configured: true, connected: true, imageMaxMb })
   } catch (error) {
     console.error(`Database health check failed: ${error.code || error.name || 'unknown error'}`)
     return response.status(503).json({ configured: true, connected: false })
@@ -254,6 +285,7 @@ app.get('/api/auth/status', async (request, response) => {
 })
 
 app.post('/api/auth/setup', async (request, response) => {
+  if (isServerless) return response.status(403).json({ error: 'Създайте администратора локално преди публикуване.' })
   const { name, email, password } = request.body ?? {}
   const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : ''
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
@@ -520,7 +552,7 @@ app.post('/api/products/:id/image', async (request, response) => {
       return current.rows[0].image_url
     })
     await removeStoredProductImage(previousImage)
-    return response.json({ image_url: `/api/products/${productId}/image?v=${encodeURIComponent(uploadedImageUrl.slice('upload:'.length))}` })
+    return response.json({ image_url: publicImageUrl(productId, uploadedImageUrl) })
   } catch (error) {
     if (uploadedImageUrl) await removeStoredProductImage(uploadedImageUrl)
     return databaseError(response, error, 'Изображението не беше запазено.')
@@ -572,14 +604,24 @@ app.get('/api/products/:id/image', async (request, response) => {
     const result = await pool.query('SELECT image_url FROM products WHERE id = $1', [productId])
     if (!result.rowCount || !result.rows[0].image_url) return response.status(404).json({ error: 'Изображението не е намерено.' })
     const imageUrl = result.rows[0].image_url
-    const match = /^upload:([0-9a-f-]{36}\.(png|jpg|webp))$/.exec(imageUrl)
+    const match = /^(upload|storage):([0-9a-f-]{36}\.(png|jpg|webp))$/.exec(imageUrl)
     if (!match) {
       const externalUrl = validImageUrl(imageUrl)
       if (!externalUrl) return response.status(404).json({ error: 'Изображението не е намерено.' })
       return response.redirect(302, externalUrl)
     }
-    const image = await readFile(path.join(productUploadDirectory, match[1]))
-    response.set('Content-Type', match[2] === 'jpg' ? 'image/jpeg' : `image/${match[2]}`)
+    let image
+    if (match[1] === 'storage') {
+      const { data, error } = await storageBucket().download(match[2])
+      if (error) {
+        if (error.statusCode === '404' || error.status === 404) return response.status(404).json({ error: 'Файлът с изображението липсва в хранилището.' })
+        throw error
+      }
+      image = Buffer.from(await data.arrayBuffer())
+    } else {
+      image = await readFile(path.join(productUploadDirectory, match[2]))
+    }
+    response.set('Content-Type', match[3] === 'jpg' ? 'image/jpeg' : `image/${match[3]}`)
     response.set('Cache-Control', 'private, max-age=3600')
     response.set('X-Content-Type-Options', 'nosniff')
     return response.send(image)
@@ -812,9 +854,7 @@ app.get('/api/stock-movements', async (_request, response) => {
     )
     return response.json(result.rows.map((movement) => ({
       ...movement,
-      image_url: movement.image_url?.startsWith('upload:')
-        ? `/api/products/${movement.product_id}/image?v=${encodeURIComponent(movement.image_url.slice('upload:'.length))}`
-        : movement.image_url,
+      image_url: publicImageUrl(movement.product_id, movement.image_url),
     })))
   } catch (error) {
     return databaseError(response, error, 'Складовите движения не могат да бъдат заредени.')
@@ -1211,11 +1251,14 @@ const distDirectory = path.resolve(currentDirectory, '../dist')
 app.use(express.static(distDirectory))
 app.get('*path', (_request, response) => response.sendFile(path.join(distDirectory, 'index.html')))
 
-const server = app.listen(port, host, () => console.log(`MARK LIGHT ERP API is listening on http://${host}:${port}`))
-
-async function shutdown() {
-  server.close()
-  if (pool) await pool.end()
+if (!isServerless) {
+  const server = app.listen(port, host, () => console.log(`MARK LIGHT ERP API is listening on http://${host}:${port}`))
+  async function shutdown() {
+    server.close()
+    if (pool) await pool.end()
+  }
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
 }
-process.on('SIGINT', shutdown)
-process.on('SIGTERM', shutdown)
+
+export default app
