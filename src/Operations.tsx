@@ -73,6 +73,7 @@ export default function Operations({
   const [notice, setNotice] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
   const [lines, setLines] = useState<LineDraft[]>([])
+  const [stockProductId, setStockProductId] = useState('')
   const [customerMode, setCustomerMode] = useState<CustomerMode>('anonymous')
   const [retailToComplete, setRetailToComplete] = useState<SalesOrder | null>(null)
 
@@ -116,8 +117,9 @@ export default function Operations({
   function openModal() {
     setError('')
     if (section === 'sales' || section === 'purchases') {
-      setLines([{ product_id: String(products[0]?.id ?? ''), quantity: 1, unit_price: section === 'sales' ? Number(products[0]?.price ?? 0) : 0 }])
+      setLines([{ product_id: String(products[0]?.id ?? ''), quantity: 1, unit_price: Number(products[0]?.price ?? 0) }])
     }
+    if (section === 'inventory') setStockProductId('')
     if (section === 'sales') setCustomerMode('anonymous')
     setModal(true)
   }
@@ -223,6 +225,7 @@ export default function Operations({
   const visiblePurchases = purchases.filter((order) => matches(order.number, order.supplier_name, order.status))
   const visibleSales = sales.filter((order) => matches(order.number, order.customer_name, order.status))
   const visibleMovements = movements.filter((movement) => matches(movement.product_name, movement.sku, movement.reason, movement.reference))
+  const stockProduct = products.find((product) => String(product.id) === stockProductId)
 
   if (apiState !== 'connected') {
     return <section className="panel operations-empty"><h2>{title}</h2><p>{apiState === 'demo' ? 'Този модул използва транзакционни записи и е наличен след свързване с PostgreSQL.' : 'Изчакайте връзката с базата или проверете настройките на DATABASE_URL.'}</p></section>
@@ -272,7 +275,8 @@ export default function Operations({
               <div className="field-row"><Input label="ЕИК / ДДС номер" name="vat_number" /><Input label="Адрес" name="address" /></div>
             </>}
             {section === 'inventory' && <>
-              <Select label="Продукт" name="product_id" required options={products.map((p) => [String(p.id), `${p.name} (${p.stock} бр.)`])} />
+              <Select label="Продукт" name="product_id" required value={stockProductId} onChange={(event) => setStockProductId(event.target.value)} options={products.map((p) => [String(p.id), `${p.name} (${p.stock} бр.)`])} />
+              {stockProduct && <div className="invoice-note">Продажна цена от каталога: <strong>{money(stockProduct.price)}</strong>. Само за справка; складовата корекция не записва цена.</div>}
               {!products.length && <span className="form-hint">Добавете продукт, преди да направите складова корекция.</span>}
               <div className="field-row"><Input label="Промяна в наличността (+/-)" name="quantity_change" type="number" step="1" required /><Input label="Основание" name="reason" placeholder="Инвентаризация, брак…" required /></div>
               <Input label="Референция" name="reference" placeholder="Документ или бележка" />
@@ -281,7 +285,8 @@ export default function Operations({
               <Select label="Доставчик" name="supplier_id" required options={suppliers.map((supplier): [string, string] => [String(supplier.id), supplier.company_name || supplier.name])} />
               {!suppliers.length && <span className="form-hint">Добавете доставчик, преди да създадете покупка.</span>}
               <Input label="Очаквана дата на доставка" name="expected_date" type="date" />
-              <OrderLines products={products} lines={lines} setLines={setLines} priceLabel="Цена на придобиване (EUR)" defaultToProductPrice={false} />
+              <div className="invoice-note">Автоматично се попълва продажната цена от каталога. Проверете и при нужда въведете цената на доставчика.</div>
+              <OrderLines products={products} lines={lines} setLines={setLines} priceLabel="Цена на придобиване (EUR)" />
               <Input label="Бележки" name="notes" />
             </>}
             {section === 'sales' && <>
@@ -293,7 +298,7 @@ export default function Operations({
               {customerMode === 'named' && <Input label="Име на клиента" name="customer_name" maxLength={300} placeholder="Име или описание на клиента" required />}
               {customerMode === 'registered' && <><Select label="Изберете клиент" name="customer_id" required options={customers.map((customer) => [String(customer.id), customer.company || customer.name])} />{!customers.length && <span className="form-hint">Няма регистрирани клиенти. Изберете друг начин или първо добавете клиент.</span>}</>}
               <div className="invoice-note">{customerMode === 'registered' ? 'При изпращане се създава оперативна фактура; плащането се записва отделно.' : 'При завършване продажбата ще намали наличностите и ще запише плащане в брой или с карта, без фактура.'} Системата не издава касов бон.</div>
-              <OrderLines products={products} lines={lines} setLines={setLines} priceLabel="Продажна цена (EUR)" defaultToProductPrice />
+              <OrderLines products={products} lines={lines} setLines={setLines} priceLabel="Продажна цена (EUR)" />
               <Input label="Бележки" name="notes" />
             </>}
             {section === 'finance' && <>
@@ -412,13 +417,13 @@ function Metric({ label, value }: { label: string; value: string }) {
   return <div className="operation-metric"><span>{label}</span><strong>{value}</strong></div>
 }
 
-function OrderLines({ products, lines, setLines, priceLabel, defaultToProductPrice }: { products: Product[]; lines: LineDraft[]; setLines: (lines: LineDraft[]) => void; priceLabel: string; defaultToProductPrice: boolean }) {
+function OrderLines({ products, lines, setLines, priceLabel }: { products: Product[]; lines: LineDraft[]; setLines: (lines: LineDraft[]) => void; priceLabel: string }) {
   return <div className="order-lines">
-    <div className="order-lines-heading"><strong>Продукти</strong><button type="button" className="text-button" onClick={() => setLines([...lines, { product_id: String(products[0]?.id ?? ''), quantity: 1, unit_price: defaultToProductPrice ? Number(products[0]?.price ?? 0) : 0 }])} disabled={lines.length >= 25 || !products.length}><Plus size={13} /> Добави ред</button></div>
+    <div className="order-lines-heading"><strong>Продукти</strong><button type="button" className="text-button" onClick={() => setLines([...lines, { product_id: String(products[0]?.id ?? ''), quantity: 1, unit_price: Number(products[0]?.price ?? 0) }])} disabled={lines.length >= 25 || !products.length}><Plus size={13} /> Добави ред</button></div>
     {lines.map((line, index) => <div className="order-line" key={index}>
       <div className="order-line-product"><ProductImage className="product-thumb order-product-image" imageUrl={products.find((product) => String(product.id) === line.product_id)?.image_url} alt="Избран продукт" /><label className="form-field"><span>Продукт</span><select required value={line.product_id} onChange={(event) => {
         const selected = products.find((product) => String(product.id) === event.target.value)
-        setLines(lines.map((item, row) => row === index ? { ...item, product_id: event.target.value, unit_price: defaultToProductPrice ? Number(selected?.price ?? 0) : item.unit_price } : item))
+        setLines(lines.map((item, row) => row === index ? { ...item, product_id: event.target.value, unit_price: Number(selected?.price ?? 0) } : item))
       }}>{products.map((product) => <option key={product.id} value={product.id}>{product.name} · {product.sku} · {product.stock} бр.</option>)}</select></label></div>
       <label className="form-field"><span>Брой</span><input type="number" min="1" step="1" required value={line.quantity} onChange={(event) => setLines(lines.map((item, row) => row === index ? { ...item, quantity: Number(event.target.value) } : item))} /></label>
       <label className="form-field"><span>{priceLabel}</span><input type="number" min="0" step="0.01" required value={line.unit_price} onChange={(event) => setLines(lines.map((item, row) => row === index ? { ...item, unit_price: Number(event.target.value) } : item))} /></label>
