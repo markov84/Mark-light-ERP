@@ -77,6 +77,23 @@ function validDate(value) {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value
 }
 
+function normalizeColorTemperature(value) {
+  if (value == null || value === '') return null
+  if (typeof value !== 'string' && typeof value !== 'number') {
+    throw new HttpError(400, 'Въведете цветна температура като число или диапазон, например 2700-6500.')
+  }
+  const match = /^(\d{1,10})(?:\s*[-–—]\s*(\d{1,10}))?$/.exec(String(value).trim())
+  if (!match || Number(match[1]) > 2147483647 ||
+      (match[2] !== undefined && (Number(match[2]) > 2147483647 || Number(match[1]) > Number(match[2])))) {
+    throw new HttpError(400, 'Въведете валидна цветна температура или нарастващ диапазон, например 2700-6500.')
+  }
+  return match[2] === undefined ? match[1] : `${match[1]}-${match[2]}`
+}
+
+function validLowStockThreshold(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 2147483647
+}
+
 function validDocumentDetails(details) {
   if (!details || typeof details !== 'object' || Array.isArray(details)) return false
   const { supplier, recipient, tax_date, payment_method, bank_name, iban } = details
@@ -434,7 +451,7 @@ app.get('/api/products', async (request, response) => {
   }
   try {
     const term = search?.trim()
-    const fields = 'id, name, sku, category, stock, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url'
+    const fields = 'id, name, sku, category, stock, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url'
     const result = term
       ? await pool.query(`SELECT ${fields} FROM products WHERE strpos(lower(name), lower($1)) > 0 OR strpos(lower(sku), lower($1)) > 0 ORDER BY name, id LIMIT 50`, [term])
       : await pool.query(`SELECT ${fields} FROM products ORDER BY created_at DESC LIMIT 500`)
@@ -446,13 +463,12 @@ app.get('/api/products', async (request, response) => {
 })
 
 app.post('/api/products', async (request, response) => {
-  const { name, sku, category, stock, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url, image_data_url } = request.body ?? {}
+  const { name, sku, category, stock, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url, image_data_url } = request.body ?? {}
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   if (!name?.trim() || (sku != null && typeof sku !== 'string') || !category?.trim() || !Number.isInteger(stock) || stock < 0 || !Number.isFinite(price) || price < 0) {
     return response.status(400).json({ error: 'Попълнете коректно всички задължителни полета.' })
   }
   if ((wattage != null && (!Number.isFinite(wattage) || wattage < 0)) ||
-      (color_temperature != null && (!Number.isInteger(color_temperature) || color_temperature < 0)) ||
       (warranty_months != null && (!Number.isInteger(warranty_months) || warranty_months < 0))) {
     return response.status(400).json({ error: 'Техническите характеристики трябва да са неотрицателни числа.' })
   }
@@ -460,6 +476,9 @@ app.post('/api/products', async (request, response) => {
   if (!image_data_url && image_url && !normalizedImageUrl) return response.status(400).json({ error: 'Изображението трябва да е от валиден HTTPS адрес.' })
   let uploadedImageUrl = null
   try {
+    const threshold = low_stock_threshold === undefined ? 5 : low_stock_threshold
+    if (!validLowStockThreshold(threshold)) throw new HttpError(400, 'Прагът за ниска наличност трябва да е неотрицателно цяло число.')
+    const temperature = normalizeColorTemperature(color_temperature)
     if (image_data_url) uploadedImageUrl = await storeProductImage(image_data_url)
     const product = await transaction(async (client) => {
       const manualSku = sku?.trim()
@@ -467,11 +486,11 @@ app.post('/api/products', async (request, response) => {
       for (let attempt = 0; attempt < 5; attempt += 1) {
         const productSku = manualSku || `ML-${randomUUID().replaceAll('-', '').slice(0, 16).toUpperCase()}`
         result = await client.query(
-          `INSERT INTO products (name, sku, category, stock, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url)
-           VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, NULLIF($8, ''), $9, NULLIF($10, ''), $11, $12)
+          `INSERT INTO products (name, sku, category, stock, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url, low_stock_threshold)
+           VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, NULLIF($8, ''), $9, NULLIF($10, ''), $11, $12, $13)
            ON CONFLICT (sku) DO NOTHING
-           RETURNING id, name, sku, category, stock, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url`,
-          [name.trim(), productSku, category.trim(), stock, price, barcode?.trim() || '', wattage ?? null, voltage?.trim() || '', color_temperature ?? null, color?.trim() || '', warranty_months ?? null, uploadedImageUrl || normalizedImageUrl],
+           RETURNING id, name, sku, category, stock, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url`,
+          [name.trim(), productSku, category.trim(), stock, price, barcode?.trim() || '', wattage ?? null, voltage?.trim() || '', temperature, color?.trim() || '', warranty_months ?? null, uploadedImageUrl || normalizedImageUrl, threshold],
         )
         if (result.rowCount) break
         if (manualSku) throw new HttpError(409, 'Вече съществува продукт с този SKU код.')
@@ -496,13 +515,12 @@ app.post('/api/products', async (request, response) => {
 
 app.put('/api/products/:id', async (request, response) => {
   const productId = Number(request.params.id)
-  const { name, sku, category, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url, image_data_url, remove_image } = request.body ?? {}
+  const { name, sku, category, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url, image_data_url, remove_image } = request.body ?? {}
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   if (!validId(productId) || !name?.trim() || !sku?.trim() || !category?.trim() || !Number.isFinite(price) || price < 0) {
     return response.status(400).json({ error: 'Попълнете коректно задължителните полета на продукта.' })
   }
   if ((wattage != null && (!Number.isFinite(wattage) || wattage < 0)) ||
-      (color_temperature != null && (!Number.isInteger(color_temperature) || color_temperature < 0)) ||
       (warranty_months != null && (!Number.isInteger(warranty_months) || warranty_months < 0))) {
     return response.status(400).json({ error: 'Техническите характеристики трябва да са неотрицателни числа.' })
   }
@@ -511,6 +529,10 @@ app.put('/api/products/:id', async (request, response) => {
   const changeImage = Boolean(image_data_url || remove_image || image_url)
   let uploadedImageUrl = null
   try {
+    if (low_stock_threshold !== undefined && !validLowStockThreshold(low_stock_threshold)) {
+      throw new HttpError(400, 'Прагът за ниска наличност трябва да е неотрицателно цяло число.')
+    }
+    const temperature = normalizeColorTemperature(color_temperature)
     if (image_data_url) uploadedImageUrl = await storeProductImage(image_data_url)
     const newImageUrl = uploadedImageUrl || (remove_image ? null : normalizedImageUrl)
     const updated = await transaction(async (client) => {
@@ -520,10 +542,11 @@ app.put('/api/products/:id', async (request, response) => {
         `UPDATE products
          SET name = $1, sku = $2, category = $3, price = $4, barcode = NULLIF($5, ''),
              wattage = $6, voltage = NULLIF($7, ''), color_temperature = $8, color = NULLIF($9, ''),
-             warranty_months = $10, image_url = CASE WHEN $11 THEN $12 ELSE image_url END, updated_at = now()
+             warranty_months = $10, image_url = CASE WHEN $11 THEN $12 ELSE image_url END,
+             low_stock_threshold = COALESCE($14, low_stock_threshold), updated_at = now()
          WHERE id = $13
-         RETURNING id, name, sku, category, stock, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url`,
-        [name.trim(), sku.trim(), category.trim(), price, barcode?.trim() || '', wattage ?? null, voltage?.trim() || '', color_temperature ?? null, color?.trim() || '', warranty_months ?? null, changeImage, newImageUrl, productId],
+         RETURNING id, name, sku, category, stock, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url`,
+        [name.trim(), sku.trim(), category.trim(), price, barcode?.trim() || '', wattage ?? null, voltage?.trim() || '', temperature, color?.trim() || '', warranty_months ?? null, changeImage, newImageUrl, productId, low_stock_threshold ?? null],
       )
       return { product: result.rows[0], previousImage: current.rows[0].image_url }
     })
@@ -1215,7 +1238,7 @@ app.get('/api/reports', async (_request, response) => {
            (SELECT COALESCE(SUM(total), 0) FROM invoices WHERE issue_date >= date_trunc('month', CURRENT_DATE)) AS invoiced_this_month,
            (SELECT COALESCE(SUM(amount), 0) FROM payments WHERE payment_date >= date_trunc('month', CURRENT_DATE)) AS received_this_month,
            (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE expense_date >= date_trunc('month', CURRENT_DATE)) AS expenses_this_month,
-           (SELECT COUNT(*) FROM products WHERE stock <= 15) AS low_stock_count`,
+           (SELECT COUNT(*) FROM products WHERE stock <= low_stock_threshold) AS low_stock_count`,
       ),
       pool.query(
         `SELECT to_char(month, 'YYYY-MM') AS month,
@@ -1225,7 +1248,7 @@ app.get('/api/reports', async (_request, response) => {
          FROM generate_series(date_trunc('month', CURRENT_DATE) - interval '5 months', date_trunc('month', CURRENT_DATE), interval '1 month') AS months(month)
          ORDER BY month`,
       ),
-      pool.query('SELECT id, name, sku, stock, price, image_url FROM products WHERE stock <= 15 ORDER BY stock, name LIMIT 50'),
+      pool.query('SELECT id, name, sku, stock, low_stock_threshold, price, image_url FROM products WHERE stock <= low_stock_threshold ORDER BY stock, name LIMIT 50'),
       pool.query(
         `SELECT p.id, p.name, p.sku, p.image_url, SUM(soi.quantity)::integer AS units_sold, SUM(soi.line_total) AS sales_total
          FROM sales_order_items soi JOIN sales_orders so ON so.id = soi.sales_order_id

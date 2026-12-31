@@ -20,16 +20,16 @@ type Section = 'overview' | 'sales' | 'invoices' | 'customers' | 'products' | 'i
 type NavItem = { id: Section; label: string; icon: typeof LayoutDashboard; count?: string }
 type AuthUser = { id: string | number; name: string; email: string; role: 'admin' | 'manager' | 'sales' | 'warehouse' | 'finance' }
 type AuthGate = 'checking' | 'setup' | 'login' | 'authenticated' | 'unavailable'
-type Product = { id: string | number; name: string; sku: string; category: string; stock: number; price: number; barcode?: string | null; wattage?: number | null; voltage?: string | null; color_temperature?: number | null; color?: string | null; warranty_months?: number | null; image_url?: string | null }
+type Product = { id: string | number; name: string; sku: string; category: string; stock: number; low_stock_threshold: number; price: number; barcode?: string | null; wattage?: number | null; voltage?: string | null; color_temperature?: string | number | null; color?: string | null; warranty_months?: number | null; image_url?: string | null }
 type Customer = { id: string | number; name: string; company: string; email: string | null; phone: string | null; address?: string | null; eik?: string | null; vat_number?: string | null; mol?: string | null; total_spent: number }
 type ApiState = 'loading' | 'demo' | 'connected' | 'error'
 
 const demoProducts: Product[] = [
-  { id: 1, name: 'LED панел 60×60 • 40W', sku: 'ML-LED-0042', category: 'LED осветление', stock: 128, price: 42.8 },
-  { id: 2, name: 'Магнитен шинопровод • 2м', sku: 'ML-TRK-0108', category: 'Шинопровод', stock: 64, price: 89 },
-  { id: 3, name: 'Линеен профил • черен 2м', sku: 'ML-PRO-0017', category: 'Профили', stock: 12, price: 31.5 },
-  { id: 4, name: 'LED лента 24V • 14.4W/m', sku: 'ML-STR-0255', category: 'LED ленти', stock: 7, price: 18.9 },
-  { id: 5, name: 'Спот за вграждане • GU10', sku: 'ML-SPT-0031', category: 'Осветителни тела', stock: 96, price: 24 },
+  { id: 1, name: 'LED панел 60×60 • 40W', sku: 'ML-LED-0042', category: 'LED осветление', stock: 128, low_stock_threshold: 5, price: 42.8 },
+  { id: 2, name: 'Магнитен шинопровод • 2м', sku: 'ML-TRK-0108', category: 'Шинопровод', stock: 64, low_stock_threshold: 5, price: 89 },
+  { id: 3, name: 'Линеен профил • черен 2м', sku: 'ML-PRO-0017', category: 'Профили', stock: 12, low_stock_threshold: 5, price: 31.5 },
+  { id: 4, name: 'LED лента 24V • 14.4W/m', sku: 'ML-STR-0255', category: 'LED ленти', stock: 7, low_stock_threshold: 5, price: 18.9 },
+  { id: 5, name: 'Спот за вграждане • GU10', sku: 'ML-SPT-0031', category: 'Осветителни тела', stock: 96, low_stock_threshold: 5, price: 24 },
 ]
 const demoCustomers: Customer[] = [
   { id: 1, name: 'Иван Петров', company: 'Архитект Студио ООД', email: 'office@architect.bg', phone: '+359 888 123 456', total_spent: 12840 },
@@ -78,6 +78,7 @@ const money = (value: number) => new Intl.NumberFormat('bg-BG', { style: 'curren
 const prettyDate = (value: string) => new Intl.DateTimeFormat('bg-BG', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(value))
 const currentYear = new Date().getFullYear()
 const todayLabel = new Intl.DateTimeFormat('bg-BG', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date()).toLocaleUpperCase('bg-BG')
+const isLowStock = (product: Product) => product.stock <= product.low_stock_threshold
 
 function imageFileAsDataUrl(file: File) {
   return new Promise<string>((resolve, reject) => {
@@ -235,6 +236,21 @@ function App() {
     const imageFile = fileValue instanceof File && fileValue.size > 0 ? fileValue : null
     const imageUrl = String(form.get('image_url') || '').trim()
     const removeImage = form.get('remove_image') === 'on'
+    const rawThreshold = String(form.get('low_stock_threshold') || '').trim()
+    const threshold = Number(rawThreshold)
+    if (!rawThreshold || !Number.isInteger(threshold) || threshold < 0 || threshold > 2147483647) {
+      setModalError('Прагът за ниска наличност трябва да е неотрицателно цяло число.')
+      return
+    }
+    const temperature = String(form.get('color_temperature') || '').trim()
+    if (temperature) {
+      const match = /^(\d{1,10})(?:\s*[-–—]\s*(\d{1,10}))?$/.exec(temperature)
+      if (!match || Number(match[1]) > 2147483647 ||
+          (match[2] !== undefined && (Number(match[2]) > 2147483647 || Number(match[1]) > Number(match[2])))) {
+        setModalError('Въведете валидна цветна температура или нарастващ диапазон, например 2700-6500.')
+        return
+      }
+    }
     if (imageFile && (imageFile.size > imageMaxMb * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(imageFile.type))) {
       setModalError(`Изберете PNG, JPEG или WebP изображение с размер до ${imageMaxMb} MB.`)
       return
@@ -249,11 +265,12 @@ function App() {
         name: form.get('name'),
         sku: form.get('sku'),
         category: form.get('category'),
+        low_stock_threshold: threshold,
         price: Number(form.get('price')),
         barcode: form.get('barcode'),
         wattage: form.get('wattage') ? Number(form.get('wattage')) : null,
         voltage: form.get('voltage'),
-        color_temperature: form.get('color_temperature') ? Number(form.get('color_temperature')) : null,
+        color_temperature: temperature || null,
         color: form.get('color'),
         warranty_months: form.get('warranty_months') ? Number(form.get('warranty_months')) : null,
       }
@@ -271,11 +288,12 @@ function App() {
           sku: String(form.get('sku') || '').trim() || `ML-DEMO-${Date.now()}`,
           category: String(form.get('category')),
           stock: editingProduct?.stock ?? Number(form.get('stock')),
+          low_stock_threshold: threshold,
           price: Number(form.get('price')),
           barcode: String(form.get('barcode') || '') || null,
           wattage: form.get('wattage') ? Number(form.get('wattage')) : null,
           voltage: String(form.get('voltage') || '') || null,
-          color_temperature: form.get('color_temperature') ? Number(form.get('color_temperature')) : null,
+          color_temperature: temperature.replace(/\s*[-–—]\s*/, '-') || null,
           color: String(form.get('color') || '') || null,
           warranty_months: form.get('warranty_months') ? Number(form.get('warranty_months')) : null,
           image_url: demoImageUrl,
@@ -413,7 +431,7 @@ function App() {
 }
 
 function Dashboard({ products, invoices, onNavigate }: { products: Product[]; invoices: Invoice[]; onNavigate: (section: Section) => void }) {
-  const lowStock = products.filter((p) => p.stock <= 15).length
+  const lowStock = products.filter(isLowStock).length
   const revenue = invoices.reduce((sum, invoice) => sum + Number(invoice.paid_total ?? (invoice.status === 'paid' ? invoice.total : 0)), 0)
   const totalOutstanding = invoices.reduce((sum, invoice) => sum + Number(invoice.balance_due ?? (invoice.status === 'paid' ? 0 : invoice.total)), 0)
   const averageOrder = invoices.length ? invoices.reduce((sum, i) => sum + Number(i.total), 0) / invoices.length : 0
@@ -456,7 +474,7 @@ function Dashboard({ products, invoices, onNavigate }: { products: Product[]; in
       </div>
       <div className="panel stock-panel">
         <div className="panel-heading"><div><h2>Ниски наличности</h2><p>Продукти за презареждане</p></div><button className="more-btn" onClick={() => onNavigate('inventory')} aria-label="Виж склада"><ArrowUpRight size={17} /></button></div>
-        {products.filter((p) => p.stock <= 15).slice(0, 3).map((product) => <div className="stock-item" key={product.id}><ProductImage className="product-thumb stock-product-image" imageUrl={product.image_url} alt={product.name} /><div className="stock-copy"><strong>{product.name}</strong><small>{product.sku}</small></div><span className={`stock-qty ${product.stock <= 8 ? 'critical' : ''}`}>{product.stock} бр.</span></div>)}
+        {products.filter(isLowStock).slice(0, 3).map((product) => <div className="stock-item" key={product.id}><ProductImage className="product-thumb stock-product-image" imageUrl={product.image_url} alt={product.name} /><div className="stock-copy"><strong>{product.name}</strong><small>{product.sku}</small></div><span className={`stock-qty ${product.stock <= 8 ? 'critical' : ''}`}>{product.stock} бр.</span></div>)}
         {!lowStock && <div className="empty-note"><Check size={17} /> Всички продукти са с достатъчна наличност.</div>}
         <button className="stock-link" onClick={() => onNavigate('inventory')}>Отвори склада <ChevronRight size={15} /></button>
       </div>
@@ -490,13 +508,13 @@ function ProductsView({ products, onAdd, onEdit, onPrint, canEdit }: { products:
       { label: 'Продукт', value: (row) => row.name, render: (row) => <span className="product-cell"><ProductImage className="product-thumb table-product-image" imageUrl={row.image_url} alt={row.name} /><span className="product-cell-details"><strong>{row.name}</strong><small>№ на продукта: {row.sku}</small></span></span> },
       { label: 'Номер на продукта (SKU)', value: (row) => row.sku }, { label: 'Категория', value: (row) => row.category },
       { label: 'Технически данни', value: (row) => [row.wattage ? `${row.wattage}W` : '', row.voltage || '', row.color_temperature ? `${row.color_temperature}K` : '', row.color || '', row.warranty_months ? `${row.warranty_months} мес.` : ''].filter(Boolean).join(' · ') || '—' },
-      { label: 'Наличност', value: (row) => Number(row.stock), render: (row) => <span className={`stock-label ${row.stock <= 15 ? 'low' : ''}`}>{row.stock} бр.</span> },
+      { label: 'Наличност', value: (row) => Number(row.stock), render: (row) => <span className={`stock-label ${isLowStock(row) ? 'low' : ''}`}>{row.stock} бр.</span> },
       { label: 'Цена (EUR)', value: (row) => Number(row.price), render: (row) => money(Number(row.price)) },
-      { label: 'Статус', value: (row) => row.stock <= 15 ? 'Ниска наличност' : 'В наличност', render: (row) => <span className={`status-badge ${row.stock <= 15 ? 'overdue' : 'paid'}`}>{row.stock <= 15 ? 'Ниска наличност' : 'В наличност'}</span> },
+      { label: 'Статус', value: (row) => isLowStock(row) ? 'Ниска наличност' : 'В наличност', render: (row) => <span className={`status-badge ${isLowStock(row) ? 'overdue' : 'paid'}`}>{isLowStock(row) ? 'Ниска наличност' : 'В наличност'}</span> },
     ]} actions={(product) => <div className="product-actions"><button className="row-more edit-product-button" aria-label={`Етикет за ${product.name}`} title="Печат на етикет" onClick={() => onPrint(product)}><Printer size={17} /></button><button className="row-more edit-product-button" aria-label={`Редактирай ${product.name}`} title="Редактирай продукт" disabled={!canEdit} onClick={() => onEdit(product)}><Pencil size={17} /></button></div>}
       renderMobile={(product) => <article className="product-card">
         <div className="product-card-heading"><ProductImage className="product-thumb table-product-image" imageUrl={product.image_url} alt={product.name} /><div><strong>{product.name}</strong><small>№ на продукта: {product.sku}</small></div></div>
-        <div className="product-card-details"><span>{product.category}</span><strong>{money(Number(product.price))}</strong><span className={`stock-label ${product.stock <= 15 ? 'low' : ''}`}>{product.stock} бр.</span></div>
+        <div className="product-card-details"><span>{product.category}</span><strong>{money(Number(product.price))}</strong><span className={`stock-label ${isLowStock(product) ? 'low' : ''}`}>{product.stock} бр.</span></div>
         <div className="product-card-actions"><button className="button button-outline" onClick={() => onPrint(product)}><Printer size={16} /> Етикет</button>{canEdit && <button className="button button-outline" onClick={() => onEdit(product)}><Pencil size={16} /> Редактирай</button>}</div>
       </article>} />
     {canEdit && <button className="floating-add" onClick={onAdd}><Plus size={16} /> Нов продукт</button>}
@@ -607,9 +625,11 @@ function CreateModal({ section, product, customer, imageMaxMb, error, busy, onCl
             <div className="field-row"><Field label="Номер на продукта (SKU)" name="sku" placeholder="Автоматичен при празно поле" defaultValue={product?.sku || ''} required={Boolean(product)} /><Field label="Категория" name="category" placeholder="Осветление" defaultValue={product?.category || ''} required /></div>
             {!product && <small className="auth-help">Оставете номера празен, за да се генерира автоматично при запазване, или въведете собствен. Номерът е различен от баркода.</small>}
             <div className="field-row">{product ? <div className="stock-readonly"><span>Наличност</span><strong>{product.stock} бр.</strong><small>Променя се през модула „Склад“.</small></div> : <Field label="Начална наличност" name="stock" type="number" min="0" step="1" placeholder="0" required />}<Field label="Цена (EUR)" name="price" type="number" min="0" step="0.01" placeholder="0.00" defaultValue={product?.price ?? ''} required /></div>
+            <Field label="Праг за ниска наличност (бр.)" name="low_stock_threshold" type="number" min="0" max="2147483647" step="1" defaultValue={product?.low_stock_threshold ?? 5} required />
+            <small className="auth-help">Предупреждение при наличност, равна на или по-малка от този праг.</small>
             <Field label="Баркод" name="barcode" placeholder="EAN / UPC" defaultValue={product?.barcode || ''} />
             <div className="field-row"><Field label="Мощност (W)" name="wattage" type="number" min="0" step="0.01" defaultValue={product?.wattage ?? ''} /><Field label="Напрежение" name="voltage" placeholder="12V / 24V / 230V" defaultValue={product?.voltage || ''} /></div>
-            <div className="field-row"><Field label="Цветна температура (K)" name="color_temperature" type="number" min="0" step="1" defaultValue={product?.color_temperature ?? ''} /><Field label="Цвят" name="color" placeholder="Черен / бял" defaultValue={product?.color || ''} /></div>
+            <div className="field-row"><Field label="Цветна температура (K)" name="color_temperature" type="text" maxLength={24} placeholder="Напр. 2700 или 2700-6500" defaultValue={product?.color_temperature ?? ''} /><Field label="Цвят" name="color" placeholder="Черен / бял" defaultValue={product?.color || ''} /></div>
             <Field label="Гаранция (месеци)" name="warranty_months" type="number" min="0" step="1" defaultValue={product?.warranty_months ?? ''} />
           </div>
           <aside className="product-image-editor">

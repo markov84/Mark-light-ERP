@@ -11,10 +11,13 @@ ALTER TABLE products
   ADD COLUMN IF NOT EXISTS barcode TEXT,
   ADD COLUMN IF NOT EXISTS wattage NUMERIC(8, 2),
   ADD COLUMN IF NOT EXISTS voltage TEXT,
-  ADD COLUMN IF NOT EXISTS color_temperature INTEGER,
+  ADD COLUMN IF NOT EXISTS color_temperature TEXT,
   ADD COLUMN IF NOT EXISTS color TEXT,
   ADD COLUMN IF NOT EXISTS warranty_months INTEGER,
-  ADD COLUMN IF NOT EXISTS image_url TEXT;
+  ADD COLUMN IF NOT EXISTS image_url TEXT,
+  ADD COLUMN IF NOT EXISTS low_stock_threshold INTEGER NOT NULL DEFAULT 5 CHECK (low_stock_threshold >= 0);
+
+ALTER TABLE products ALTER COLUMN color_temperature TYPE TEXT USING color_temperature::text;
 
 ALTER TABLE invoices
   ADD COLUMN IF NOT EXISTS vat_rate NUMERIC(5, 2),

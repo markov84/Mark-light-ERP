@@ -22,11 +22,12 @@ CREATE TABLE IF NOT EXISTS products (
   barcode TEXT UNIQUE,
   wattage NUMERIC(8, 2),
   voltage TEXT,
-  color_temperature INTEGER,
+  color_temperature TEXT,
   color TEXT,
   warranty_months INTEGER,
   image_url TEXT,
   stock INTEGER NOT NULL DEFAULT 0 CHECK (stock >= 0),
+  low_stock_threshold INTEGER NOT NULL DEFAULT 5 CHECK (low_stock_threshold >= 0),
   price NUMERIC(12, 2) NOT NULL CHECK (price >= 0),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
