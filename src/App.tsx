@@ -90,7 +90,15 @@ function imageFileAsDataUrl(file: File) {
 }
 
 function App() {
-  const [section, setSection] = useState<Section>('overview')
+  const [section, setSection] = useState<Section>(() => {
+    try {
+      const savedSection = sessionStorage.getItem('mark-light-section')
+      return navGroups.flatMap((group) => group.items).find((item) => item.id === savedSection)?.id ?? 'overview'
+    } catch (error) {
+      console.warn('Избраният модул не може да бъде възстановен.', error)
+      return 'overview'
+    }
+  })
   const [products, setProducts] = useState<Product[]>([])
   const [customers, setCustomers] = useState<Customer[]>([])
   const [invoices, setInvoices] = useState<Invoice[]>([])
@@ -118,6 +126,14 @@ function App() {
   }, [theme])
 
   useEffect(() => {
+    try {
+      sessionStorage.setItem('mark-light-section', section)
+    } catch (error) {
+      console.warn('Избраният модул не може да бъде запазен.', error)
+    }
+  }, [section])
+
+  useEffect(() => {
     let active = true
     async function load() {
       try {
@@ -132,6 +148,10 @@ function App() {
         if (auth.configured && !auth.authenticated) {
           setAuthGate('login')
           return
+        }
+        if (auth.user) {
+          const role = auth.user.role
+          setSection((current) => roleSections[role].includes(current) ? current : 'overview')
         }
         setCurrentUser(auth.user)
         setAuthGate('authenticated')
