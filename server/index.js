@@ -8,6 +8,7 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
+import { adjustLocationStock, LocationInventoryError, transferLocationStock } from './location-inventory.js'
 
 const { Pool } = pg
 const scrypt = promisify(scryptCallback)
@@ -204,7 +205,7 @@ function validOrderItems(items, priceField) {
 }
 
 function databaseError(response, error, fallback) {
-  if (error instanceof HttpError) return response.status(error.status).json({ error: error.message })
+  if (error instanceof HttpError || error instanceof LocationInventoryError) return response.status(error.status).json({ error: error.message })
   if (error.code === '23503') return response.status(400).json({ error: 'Избраният клиент, доставчик или продукт не съществува.' })
   if (error.code === '23505') return response.status(409).json({ error: 'Записът вече съществува.' })
   console.error(`${fallback} failed:`, error.message)
@@ -262,6 +263,8 @@ function permissionForPath(routePath) {
   const permissions = {
     'sales-orders': 'sales',
     'stock-movements': 'inventory',
+    'stock-transfers': 'inventory',
+    locations: 'products',
     'invoice-issuer': 'invoices',
     expenses: 'finance',
   }
@@ -290,7 +293,8 @@ app.get('/api/auth/status', async (request, response) => {
     const token = cookieToken(request)
     if (!token) return response.json({ configured: true, setupRequired: false, authenticated: false, user: null })
     const result = await pool.query(
-      `SELECT u.id, u.name, u.email, u.role
+      `SELECT u.id, u.name, u.email, u.role, u.location_id,
+              (SELECT id FROM locations WHERE is_central AND active) AS central_location_id
        FROM erp_sessions s JOIN erp_users u ON u.id = s.user_id
        WHERE s.token_hash = $1 AND s.expires_at > now() AND u.active = true`,
       [sessionTokenHash(token)],
@@ -378,7 +382,8 @@ app.use('/api', async (request, response, next) => {
   if (!token) return response.status(401).json({ error: 'Необходимо е влизане в системата.' })
   try {
     const result = await pool.query(
-      `SELECT u.id, u.name, u.email, u.role
+      `SELECT u.id, u.name, u.email, u.role, u.location_id,
+              (SELECT id FROM locations WHERE is_central AND active) AS central_location_id
        FROM erp_sessions s JOIN erp_users u ON u.id = s.user_id
        WHERE s.token_hash = $1 AND s.expires_at > now() AND u.active = true`,
       [sessionTokenHash(token)],
@@ -388,6 +393,14 @@ app.use('/api', async (request, response, next) => {
       return response.status(401).json({ error: 'Сесията е изтекла. Влезте отново.' })
     }
     const user = result.rows[0]
+    const unrestricted = user.role === 'admin' || user.role === 'manager'
+    const selectedLocation = request.get('X-ERP-Location')
+    const locationId = selectedLocation || user.location_id || (unrestricted ? user.central_location_id : null)
+    if (!validId(locationId) || (!unrestricted && Number(locationId) !== Number(user.location_id))) {
+      return response.status(403).json({ error: 'Нямате право да работите в този обект.' })
+    }
+    const location = await pool.query('SELECT id FROM locations WHERE id = $1 AND active = true', [locationId])
+    if (!location.rowCount) return response.status(403).json({ error: 'Работният обект не съществува или не е активен.' })
     const permission = permissionForPath(request.path)
     const allowed = rolePermissions[user.role]
     if (permission === 'users' && user.role !== 'admin') return response.status(403).json({ error: 'Само администратор може да управлява потребители.' })
@@ -396,23 +409,63 @@ app.use('/api', async (request, response, next) => {
     }
     const readOnlyModules = {
       sales: ['products'],
-      warehouse: [],
+      warehouse: ['products'],
       finance: ['customers', 'products', 'suppliers'],
     }
     if (readOnlyModules[user.role]?.includes(permission) && request.method !== 'GET') {
       return response.status(403).json({ error: 'Тази роля има само права за преглед в модула.' })
     }
     request.erpUser = user
+    request.locationId = Number(locationId)
+    request.locationScope = unrestricted ? null : Number(user.location_id)
     return next()
   } catch (error) {
     return databaseError(response, error, 'Проверката на достъпа не беше успешна.')
   }
 })
 
+app.get('/api/locations', async (_request, response) => {
+  try {
+    const result = await pool.query('SELECT id, name, is_central FROM locations WHERE active = true ORDER BY is_central DESC, name, id')
+    return response.json(result.rows)
+  } catch (error) {
+    return databaseError(response, error, 'Обектите не могат да бъдат заредени.')
+  }
+})
+
+app.post('/api/locations', async (request, response) => {
+  if (!['admin', 'manager'].includes(request.erpUser.role)) return response.status(403).json({ error: 'Само управител може да добавя обекти.' })
+  const { name } = request.body ?? {}
+  if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 120) {
+    return response.status(400).json({ error: 'Въведете име на обект между 2 и 120 символа.' })
+  }
+  try {
+    const result = await pool.query(
+      'INSERT INTO locations (code, name) VALUES ($1, $2) RETURNING id, name, is_central',
+      [`location-${randomUUID()}`, name.trim()],
+    )
+    return response.status(201).json(result.rows[0])
+  } catch (error) {
+    return databaseError(response, error, 'Обектът не беше създаден.')
+  }
+})
+
+app.post('/api/stock-transfers', async (request, response) => {
+  const { product_id, destination_id, quantity } = request.body ?? {}
+  try {
+    const transfer = await transaction((client) => transferLocationStock(client, {
+      actor: request.erpUser, productId: product_id, sourceId: request.locationId, destinationId: destination_id, quantity,
+    }))
+    return response.status(201).json(transfer)
+  } catch (error) {
+    return databaseError(response, error, 'Трансферът не беше записан.')
+  }
+})
+
 app.get('/api/users', async (_request, response) => {
   try {
     const result = await pool.query(
-      'SELECT id, name, email, role, active, created_at::text FROM erp_users ORDER BY created_at',
+      'SELECT id, name, email, role, location_id, active, created_at::text FROM erp_users ORDER BY created_at',
     )
     return response.json(result.rows)
   } catch (error) {
@@ -421,25 +474,46 @@ app.get('/api/users', async (_request, response) => {
 })
 
 app.post('/api/users', async (request, response) => {
-  const { name, email, password, role } = request.body ?? {}
+  const { name, email, password, role, location_id } = request.body ?? {}
   const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : ''
   if (typeof name !== 'string' || name.trim().length < 2 || name.trim().length > 120 ||
       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) ||
       typeof password !== 'string' || password.length < 12 || password.length > 256 ||
-      !Object.hasOwn(rolePermissions, role) || role === 'admin') {
-    return response.status(400).json({ error: 'Проверете името, имейла, паролата (минимум 12 символа) и ролята.' })
+      !Object.hasOwn(rolePermissions, role) || role === 'admin' ||
+      (role !== 'manager' && !validId(location_id))) {
+    return response.status(400).json({ error: 'Проверете името, имейла, паролата, ролята и работния обект.' })
   }
   try {
     const hash = await passwordHash(password)
     const result = await pool.query(
-      `INSERT INTO erp_users (name, email, password_hash, role)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, name, email, role, active, created_at::text`,
-      [name.trim(), normalizedEmail, hash, role],
+      `INSERT INTO erp_users (name, email, password_hash, role, location_id)
+       SELECT $1, $2, $3, $4, $5
+       WHERE $5::bigint IS NULL OR EXISTS (SELECT 1 FROM locations WHERE id = $5 AND active)
+       RETURNING id, name, email, role, location_id, active, created_at::text`,
+      [name.trim(), normalizedEmail, hash, role, role === 'manager' ? null : location_id],
     )
+    if (!result.rowCount) return response.status(400).json({ error: 'Избраният обект не съществува или не е активен.' })
     return response.status(201).json(result.rows[0])
   } catch (error) {
     return databaseError(response, error, 'Потребителят не беше създаден.')
+  }
+})
+
+app.put('/api/users/:id/location', async (request, response) => {
+  const { location_id } = request.body ?? {}
+  if (!validId(request.params.id) || !validId(location_id)) return response.status(400).json({ error: 'Изберете потребител и обект.' })
+  try {
+    const result = await pool.query(
+      `UPDATE erp_users SET location_id = $1, updated_at = now()
+       WHERE id = $2 AND role NOT IN ('admin', 'manager')
+       AND EXISTS (SELECT 1 FROM locations WHERE id = $1 AND active)
+       RETURNING id, location_id`,
+      [location_id, request.params.id],
+    )
+    if (!result.rowCount) return response.status(404).json({ error: 'Потребителят или активният обект не съществува.' })
+    return response.json(result.rows[0])
+  } catch (error) {
+    return databaseError(response, error, 'Обектът на потребителя не беше променен.')
   }
 })
 
@@ -451,7 +525,9 @@ app.get('/api/products', async (request, response) => {
   }
   try {
     const term = search?.trim()
-    const fields = 'id, name, sku, category, stock, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url'
+    const fields = `id, name, sku, category, stock, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url,
+      COALESCE((SELECT json_agg(json_build_object('id', l.id, 'name', l.name, 'stock', COALESCE(ls.quantity, 0)) ORDER BY l.is_central DESC, l.name)
+        FROM locations l LEFT JOIN location_stock ls ON ls.location_id = l.id AND ls.product_id = products.id WHERE l.active), '[]'::json) AS locations`
     const result = term
       ? await pool.query(`SELECT ${fields} FROM products WHERE strpos(lower(name), lower($1)) > 0 OR strpos(lower(sku), lower($1)) > 0 ORDER BY name, id LIMIT 50`, [term])
       : await pool.query(`SELECT ${fields} FROM products ORDER BY created_at DESC LIMIT 500`)
@@ -490,20 +566,16 @@ app.post('/api/products', async (request, response) => {
            VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, NULLIF($8, ''), $9, NULLIF($10, ''), $11, $12, $13)
            ON CONFLICT (sku) DO NOTHING
            RETURNING id, name, sku, category, stock, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url`,
-          [name.trim(), productSku, category.trim(), stock, price, barcode?.trim() || '', wattage ?? null, voltage?.trim() || '', temperature, color?.trim() || '', warranty_months ?? null, uploadedImageUrl || normalizedImageUrl, threshold],
+          [name.trim(), productSku, category.trim(), 0, price, barcode?.trim() || '', wattage ?? null, voltage?.trim() || '', temperature, color?.trim() || '', warranty_months ?? null, uploadedImageUrl || normalizedImageUrl, threshold],
         )
         if (result.rowCount) break
         if (manualSku) throw new HttpError(409, 'Вече съществува продукт с този SKU код.')
       }
       if (!result?.rowCount) throw new HttpError(500, 'Не беше възможно генериране на уникален продуктов код. Опитайте отново.')
       if (stock > 0) {
-        await client.query(
-          `INSERT INTO stock_movements (product_id, quantity_change, reason, reference)
-           VALUES ($1, $2, 'Начална наличност', 'Създаване на продукт')`,
-          [result.rows[0].id, stock],
-        )
+        await adjustLocationStock(client, { actor: request.erpUser, productId: result.rows[0].id, locationId: request.locationId, change: stock, reason: 'Начална наличност', reference: 'Създаване на продукт' })
       }
-      return result.rows[0]
+      return { ...result.rows[0], stock }
     })
     return response.status(201).json(productWithPublicImage(product))
   } catch (error) {
@@ -654,16 +726,17 @@ app.get('/api/products/:id/image', async (request, response) => {
   }
 })
 
-app.get('/api/customers', async (_request, response) => {
+app.get('/api/customers', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   try {
     const result = await pool.query(
       `SELECT c.id, c.name, c.company, c.email, c.phone, c.address, c.eik, c.vat_number, c.mol,
         COALESCE(SUM(p.total_paid), 0)::numeric AS total_spent
        FROM customers c
-       LEFT JOIN invoices i ON i.customer_id = c.id
+       LEFT JOIN invoices i ON i.customer_id = c.id AND ($1::bigint IS NULL OR i.location_id = $1)
        LEFT JOIN (SELECT invoice_id, SUM(amount) AS total_paid FROM payments GROUP BY invoice_id) p ON p.invoice_id = i.id
        GROUP BY c.id ORDER BY c.created_at DESC LIMIT 500`,
+      [request.locationScope],
     )
     return response.json(result.rows)
   } catch (error) {
@@ -715,16 +788,19 @@ app.put('/api/customers/:id', async (request, response) => {
   }
 })
 
-app.get('/api/invoices', async (_request, response) => {
+app.get('/api/invoices', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   try {
     const result = await pool.query(
       `SELECT i.id, i.invoice_number AS number, i.customer_name, i.issue_date::text, i.due_date::text, i.total, i.status, i.vat_rate,
               COALESCE(p.total_paid, 0) AS paid_total,
-              GREATEST(i.total - COALESCE(p.total_paid, 0), 0) AS balance_due
+              GREATEST(i.total - COALESCE(p.total_paid, 0), 0) AS balance_due, i.location_id, l.name AS location_name
        FROM invoices i
        LEFT JOIN (SELECT invoice_id, SUM(amount) AS total_paid FROM payments GROUP BY invoice_id) p ON p.invoice_id = i.id
+       LEFT JOIN locations l ON l.id = i.location_id
+       WHERE ($1::bigint IS NULL OR i.location_id = $1)
        ORDER BY i.issue_date DESC, i.created_at DESC LIMIT 500`,
+      [request.locationScope],
     )
     return response.json(result.rows)
   } catch (error) {
@@ -749,8 +825,8 @@ app.get('/api/invoices/:id', async (request, response) => {
               ) ORDER BY ii.id) FROM invoice_items ii WHERE ii.invoice_id = i.id), '[]'::json) AS items
        FROM invoices i
        LEFT JOIN (SELECT invoice_id, SUM(amount) AS total_paid FROM payments GROUP BY invoice_id) p ON p.invoice_id = i.id
-       WHERE i.id = $1`,
-      [invoiceId],
+       WHERE i.id = $1 AND ($2::bigint IS NULL OR i.location_id = $2)`,
+      [invoiceId, request.locationScope],
     )
     if (!result.rowCount) return response.status(404).json({ error: 'Фактурата не съществува.' })
     return response.json(result.rows[0])
@@ -782,8 +858,8 @@ app.put('/api/invoices/:id/document-details', async (request, response) => {
   try {
     const snapshot = { ...document_details, completed_later: true }
     const result = await pool.query(
-      'UPDATE invoices SET document_details = $1::jsonb WHERE id = $2 AND document_details IS NULL RETURNING document_details',
-      [JSON.stringify(snapshot), invoiceId],
+      'UPDATE invoices SET document_details = $1::jsonb WHERE id = $2 AND document_details IS NULL AND ($3::bigint IS NULL OR location_id = $3) RETURNING document_details',
+      [JSON.stringify(snapshot), invoiceId, request.locationScope],
     )
     if (!result.rowCount) return response.status(409).json({ error: 'Фактурата не съществува или данните вече са записани. Презаредете документа.' })
     return response.json(result.rows[0])
@@ -806,11 +882,11 @@ app.post('/api/invoices', async (request, response) => {
       if (!customer.rowCount) throw new HttpError(404, 'Клиентът не съществува.')
       const created = await client.query(
         `WITH ${invoiceNumberSource}
-         INSERT INTO invoices (invoice_number, customer_id, customer_name, total, status, due_date, vat_rate, document_details)
-         SELECT ${invoiceNumberExpression}, $1, $2, 0, 'pending', $3, 20, $4::jsonb
+         INSERT INTO invoices (invoice_number, customer_id, customer_name, total, status, due_date, vat_rate, document_details, location_id)
+         SELECT ${invoiceNumberExpression}, $1, $2, 0, 'pending', $3, 20, $4::jsonb, $5
          FROM next_invoice_number sequence_number
          RETURNING id, invoice_number AS number, customer_name, issue_date::text, due_date::text, status, vat_rate, document_details`,
-        [customer_id, customer.rows[0].company || customer.rows[0].name, due_date || null, JSON.stringify(document_details)],
+        [customer_id, customer.rows[0].company || customer.rows[0].name, due_date || null, JSON.stringify(document_details), request.locationId],
       )
       if (!created.rowCount) throw new HttpError(409, 'Поредицата от десетцифрени номера на фактури е изчерпана.')
       for (const item of items) {
@@ -866,14 +942,18 @@ app.post('/api/suppliers', async (request, response) => {
   }
 })
 
-app.get('/api/stock-movements', async (_request, response) => {
+app.get('/api/stock-movements', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   try {
     const result = await pool.query(
-      `SELECT m.id, m.product_id, p.name AS product_name, p.sku, m.quantity_change, m.reason, m.reference, m.created_at::text
+      `SELECT m.id, m.product_id, p.name AS product_name, p.sku, m.quantity_change, m.reason, m.reference, m.created_at::text,
+              l.name AS location_name
              , p.image_url
        FROM stock_movements m JOIN products p ON p.id = m.product_id
+       LEFT JOIN locations l ON l.id = m.location_id
+       WHERE ($1::bigint IS NULL OR m.location_id = $1)
        ORDER BY m.created_at DESC LIMIT 500`,
+      [request.locationScope],
     )
     return response.json(result.rows.map((movement) => ({
       ...movement,
@@ -891,38 +971,22 @@ app.post('/api/stock-movements', async (request, response) => {
     return response.status(400).json({ error: 'Изберете продукт и въведете ненулево цяло количество и основание.' })
   }
   try {
-    const movement = await transaction(async (client) => {
-      const product = await client.query(
-        `UPDATE products SET stock = stock + $1, updated_at = now()
-         WHERE id = $2 AND stock + $1 >= 0
-         RETURNING id, name, sku, stock`,
-        [quantity_change, product_id],
-      )
-      if (!product.rowCount) {
-        const exists = await client.query('SELECT 1 FROM products WHERE id = $1', [product_id])
-        if (!exists.rowCount) throw new HttpError(404, 'Продуктът не съществува.')
-        throw new HttpError(409, 'Наличността не може да стане отрицателна.')
-      }
-      const inserted = await client.query(
-        `INSERT INTO stock_movements (product_id, quantity_change, reason, reference)
-         VALUES ($1, $2, $3, NULLIF($4, ''))
-         RETURNING id, product_id, quantity_change, reason, reference, created_at::text`,
-        [product_id, quantity_change, reason.trim(), reference?.trim() || ''],
-      )
-      return { ...inserted.rows[0], product_name: product.rows[0].name, sku: product.rows[0].sku, stock: product.rows[0].stock }
-    })
+    const movement = await transaction((client) => adjustLocationStock(client, {
+      actor: request.erpUser, productId: product_id, locationId: request.locationId,
+      change: quantity_change, reason, reference: reference?.trim() || '',
+    }))
     return response.status(201).json(movement)
   } catch (error) {
     return databaseError(response, error, 'Складовото движение не беше записано.')
   }
 })
 
-app.get('/api/purchases', async (_request, response) => {
+app.get('/api/purchases', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   try {
     const result = await pool.query(
       `SELECT po.id, po.order_number AS number, po.supplier_id, s.name AS supplier_name, po.status,
-              po.order_date::text, po.expected_date::text, po.received_at::text, po.total, po.notes,
+              po.order_date::text, po.expected_date::text, po.received_at::text, po.total, po.notes, po.location_id, l.name AS location_name,
               COALESCE((
                 SELECT json_agg(json_build_object(
                   'product_id', poi.product_id, 'product_name', p.name, 'sku', p.sku,
@@ -932,7 +996,10 @@ app.get('/api/purchases', async (_request, response) => {
                 WHERE poi.purchase_order_id = po.id
               ), '[]'::json) AS items
        FROM purchase_orders po JOIN suppliers s ON s.id = po.supplier_id
+       LEFT JOIN locations l ON l.id = po.location_id
+       WHERE ($1::bigint IS NULL OR po.location_id = $1)
        ORDER BY po.order_date DESC, po.created_at DESC LIMIT 500`,
+      [request.locationScope],
     )
     return response.json(result.rows)
   } catch (error) {
@@ -949,11 +1016,11 @@ app.post('/api/purchases', async (request, response) => {
   try {
     const order = await transaction(async (client) => {
       const created = await client.query(
-        `INSERT INTO purchase_orders (order_number, supplier_id, expected_date, notes)
-         SELECT 'PO-' || to_char(CURRENT_DATE, 'YYYY') || '-' || lpad(sequence_number.value, greatest(5, length(sequence_number.value)), '0'), $1, $2, NULLIF($3, '')
+        `INSERT INTO purchase_orders (order_number, supplier_id, expected_date, notes, location_id)
+         SELECT 'PO-' || to_char(CURRENT_DATE, 'YYYY') || '-' || lpad(sequence_number.value, greatest(5, length(sequence_number.value)), '0'), $1, $2, NULLIF($3, ''), $4
          FROM (SELECT nextval('purchase_order_number_seq')::text AS value) sequence_number
          RETURNING id, order_number AS number, supplier_id, status, order_date::text, expected_date::text, total, notes`,
-        [supplier_id, expected_date || null, notes?.trim() || ''],
+        [supplier_id, expected_date || null, notes?.trim() || '', request.locationId],
       )
       const row = created.rows[0]
       for (const item of items) {
@@ -977,17 +1044,14 @@ app.post('/api/purchases/:id/receive', async (request, response) => {
   if (!validId(purchaseId)) return response.status(400).json({ error: 'Невалиден номер на покупка.' })
   try {
     const order = await transaction(async (client) => {
-      const found = await client.query('SELECT id, order_number, status FROM purchase_orders WHERE id = $1 FOR UPDATE', [purchaseId])
+      const found = await client.query('SELECT id, order_number, status, location_id FROM purchase_orders WHERE id = $1 FOR UPDATE', [purchaseId])
       if (!found.rowCount) throw new HttpError(404, 'Покупката не съществува.')
       if (found.rows[0].status !== 'ordered') throw new HttpError(409, 'Само поръчка със статус „Очаква доставка“ може да бъде приета.')
-      const items = await client.query('SELECT product_id, quantity FROM purchase_order_items WHERE purchase_order_id = $1', [purchaseId])
+      if (!validId(found.rows[0].location_id)) throw new HttpError(409, 'Покупката няма определен обект.')
+      if (request.locationScope !== null && Number(found.rows[0].location_id) !== request.locationScope) throw new HttpError(403, 'Нямате право да приемате покупки в този обект.')
+      const items = await client.query('SELECT product_id, quantity FROM purchase_order_items WHERE purchase_order_id = $1 ORDER BY product_id', [purchaseId])
       for (const item of items.rows) {
-        await client.query('UPDATE products SET stock = stock + $1, updated_at = now() WHERE id = $2', [item.quantity, item.product_id])
-        await client.query(
-          `INSERT INTO stock_movements (product_id, quantity_change, reason, reference)
-           VALUES ($1, $2, 'Получена покупка', $3)`,
-          [item.product_id, item.quantity, found.rows[0].order_number],
-        )
+        await adjustLocationStock(client, { actor: request.erpUser, productId: item.product_id, locationId: found.rows[0].location_id, change: item.quantity, reason: 'Получена покупка', reference: found.rows[0].order_number })
       }
       const updated = await client.query(
         `UPDATE purchase_orders SET status = 'received', received_at = now(), updated_at = now()
@@ -1002,12 +1066,12 @@ app.post('/api/purchases/:id/receive', async (request, response) => {
   }
 })
 
-app.get('/api/sales-orders', async (_request, response) => {
+app.get('/api/sales-orders', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   try {
     const result = await pool.query(
       `SELECT so.id, so.order_number AS number, so.customer_id, so.customer_name, so.is_retail, so.status,
-              so.order_date::text, so.shipped_at::text, so.total, so.invoice_id,
+              so.order_date::text, so.shipped_at::text, so.total, so.invoice_id, so.location_id, l.name AS location_name,
               COALESCE((
                 SELECT json_agg(json_build_object(
                   'product_id', soi.product_id, 'product_name', p.name, 'sku', p.sku,
@@ -1016,7 +1080,10 @@ app.get('/api/sales-orders', async (_request, response) => {
                 FROM sales_order_items soi JOIN products p ON p.id = soi.product_id
                 WHERE soi.sales_order_id = so.id
               ), '[]'::json) AS items
-       FROM sales_orders so ORDER BY so.order_date DESC, so.created_at DESC LIMIT 500`,
+       FROM sales_orders so LEFT JOIN locations l ON l.id = so.location_id
+       WHERE ($1::bigint IS NULL OR so.location_id = $1)
+       ORDER BY so.order_date DESC, so.created_at DESC LIMIT 500`,
+      [request.locationScope],
     )
     return response.json(result.rows)
   } catch (error) {
@@ -1047,11 +1114,11 @@ app.post('/api/sales-orders', async (request, response) => {
         customerName = customer.rows[0].company || customer.rows[0].name
       }
       const created = await client.query(
-        `INSERT INTO sales_orders (order_number, customer_id, customer_name, notes, is_retail)
-         SELECT 'SO-' || to_char(CURRENT_DATE, 'YYYY') || '-' || lpad(sequence_number.value, greatest(5, length(sequence_number.value)), '0'), $1, $2, NULLIF($3, ''), $4
+        `INSERT INTO sales_orders (order_number, customer_id, customer_name, notes, is_retail, location_id)
+         SELECT 'SO-' || to_char(CURRENT_DATE, 'YYYY') || '-' || lpad(sequence_number.value, greatest(5, length(sequence_number.value)), '0'), $1, $2, NULLIF($3, ''), $4, $5
          FROM (SELECT nextval('sales_order_number_seq')::text AS value) sequence_number
          RETURNING id, order_number AS number, customer_id, customer_name, is_retail, status, order_date::text, total, notes`,
-        [mode === 'registered' ? customer_id : null, customerName, notes?.trim() || '', mode !== 'registered'],
+        [mode === 'registered' ? customer_id : null, customerName, notes?.trim() || '', mode !== 'registered', request.locationId],
       )
       const row = created.rows[0]
       for (const item of items) {
@@ -1076,39 +1143,31 @@ app.post('/api/sales-orders/:id/ship', async (request, response) => {
   if (!validId(salesOrderId)) return response.status(400).json({ error: 'Невалиден номер на продажба.' })
   try {
     const result = await transaction(async (client) => {
-      const found = await client.query('SELECT id, order_number, customer_id, customer_name, is_retail, status, total FROM sales_orders WHERE id = $1 FOR UPDATE', [salesOrderId])
+      const found = await client.query('SELECT id, order_number, customer_id, customer_name, is_retail, status, total, location_id FROM sales_orders WHERE id = $1 FOR UPDATE', [salesOrderId])
       if (!found.rowCount) throw new HttpError(404, 'Продажбата не съществува.')
       const order = found.rows[0]
       if (order.status !== 'pending') throw new HttpError(409, 'Само неизпратена поръчка може да бъде изпратена.')
+      if (!validId(order.location_id)) throw new HttpError(409, 'Продажбата няма определен обект.')
+      if (request.locationScope !== null && Number(order.location_id) !== request.locationScope) throw new HttpError(403, 'Нямате право да изпращате продажби от този обект.')
       if (order.is_retail && !['cash', 'card'].includes(payment_method)) throw new HttpError(400, 'Изберете плащане в брой или с карта.')
       const items = await client.query(
         `SELECT soi.product_id, p.name, soi.quantity, soi.unit_price
          FROM sales_order_items soi JOIN products p ON p.id = soi.product_id
-         WHERE soi.sales_order_id = $1`,
+         WHERE soi.sales_order_id = $1 ORDER BY soi.product_id`,
         [salesOrderId],
       )
       for (const item of items.rows) {
-        const updatedProduct = await client.query(
-          `UPDATE products SET stock = stock - $1, updated_at = now()
-           WHERE id = $2 AND stock >= $1 RETURNING id`,
-          [item.quantity, item.product_id],
-        )
-        if (!updatedProduct.rowCount) throw new HttpError(409, `Недостатъчна наличност за „${item.name}“.`)
-        await client.query(
-          `INSERT INTO stock_movements (product_id, quantity_change, reason, reference)
-           VALUES ($1, $2, 'Изпратена продажба', $3)`,
-          [item.product_id, -item.quantity, order.order_number],
-        )
+        await adjustLocationStock(client, { actor: request.erpUser, productId: item.product_id, locationId: order.location_id, change: -item.quantity, reason: 'Изпратена продажба', reference: order.order_number })
       }
       let invoice = null
       if (!order.is_retail) {
         const createdInvoice = await client.query(
           `WITH ${invoiceNumberSource}
-           INSERT INTO invoices (invoice_number, customer_id, customer_name, total, status, vat_rate)
-           SELECT ${invoiceNumberExpression}, $1, $2, $3, 'pending', 20
+           INSERT INTO invoices (invoice_number, customer_id, customer_name, total, status, vat_rate, location_id)
+           SELECT ${invoiceNumberExpression}, $1, $2, $3, 'pending', 20, $4
            FROM next_invoice_number sequence_number
            RETURNING id, invoice_number`,
-          [order.customer_id, order.customer_name, order.total],
+          [order.customer_id, order.customer_name, order.total, order.location_id],
         )
         if (!createdInvoice.rowCount) throw new HttpError(409, 'Поредицата от десетцифрени номера на фактури е изчерпана.')
         invoice = createdInvoice.rows[0]
@@ -1151,7 +1210,7 @@ app.post('/api/invoices/:id/payments', async (request, response) => {
   }
   try {
     const payment = await transaction(async (client) => {
-      const invoice = await client.query('SELECT id, total FROM invoices WHERE id = $1 FOR UPDATE', [invoiceId])
+      const invoice = await client.query('SELECT id, total FROM invoices WHERE id = $1 AND ($2::bigint IS NULL OR location_id = $2) FOR UPDATE', [invoiceId, request.locationScope])
       if (!invoice.rowCount) throw new HttpError(404, 'Фактурата не съществува.')
       const paid = await client.query('SELECT COALESCE(SUM(amount), 0) AS total FROM payments WHERE invoice_id = $1', [invoiceId])
       const remainingCents = Math.round(Number(invoice.rows[0].total) * 100) - Math.round(Number(paid.rows[0].total) * 100)
@@ -1185,10 +1244,10 @@ app.post('/api/expenses', async (request, response) => {
   if (supplier_id != null && !validId(supplier_id)) return response.status(400).json({ error: 'Невалиден доставчик.' })
   try {
     const result = await pool.query(
-      `INSERT INTO expenses (description, category, amount, expense_date, supplier_id, payment_method, notes)
-       VALUES ($1, $2, $3, COALESCE($4::date, CURRENT_DATE), $5, COALESCE(NULLIF($6, ''), 'bank_transfer'), NULLIF($7, ''))
+      `INSERT INTO expenses (description, category, amount, expense_date, supplier_id, payment_method, notes, location_id)
+       VALUES ($1, $2, $3, COALESCE($4::date, CURRENT_DATE), $5, COALESCE(NULLIF($6, ''), 'bank_transfer'), NULLIF($7, ''), $8)
        RETURNING id, description, category, amount, expense_date::text, supplier_id, payment_method, notes`,
-      [description.trim(), category.trim(), amount, expense_date || null, supplier_id || null, payment_method?.trim() || '', notes?.trim() || ''],
+      [description.trim(), category.trim(), amount, expense_date || null, supplier_id || null, payment_method?.trim() || '', notes?.trim() || '', request.locationId],
     )
     return response.status(201).json(result.rows[0])
   } catch (error) {
@@ -1196,30 +1255,36 @@ app.post('/api/expenses', async (request, response) => {
   }
 })
 
-app.get('/api/finance', async (_request, response) => {
+app.get('/api/finance', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   try {
     const [summary, payments, expenses] = await Promise.all([
       pool.query(
         `SELECT
-           (SELECT COALESCE(SUM(amount), 0) FROM payments WHERE payment_date >= date_trunc('month', CURRENT_DATE)) AS received_this_month,
+           (SELECT COALESCE(SUM(p.amount), 0) FROM payments p LEFT JOIN invoices i ON i.id = p.invoice_id LEFT JOIN sales_orders so ON so.id = p.sales_order_id
+            WHERE p.payment_date >= date_trunc('month', CURRENT_DATE) AND ($1::bigint IS NULL OR COALESCE(i.location_id, so.location_id) = $1)) AS received_this_month,
            (SELECT COALESCE(SUM(i.total - COALESCE(p.total_paid, 0)), 0)
               FROM invoices i LEFT JOIN (SELECT invoice_id, SUM(amount) AS total_paid FROM payments GROUP BY invoice_id) p ON p.invoice_id = i.id
-             WHERE i.total > COALESCE(p.total_paid, 0)) AS receivables,
-           (SELECT COALESCE(SUM(total), 0) FROM purchase_orders WHERE status = 'received' AND received_at >= date_trunc('month', CURRENT_DATE)) AS purchases_this_month,
-           (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE expense_date >= date_trunc('month', CURRENT_DATE)) AS expenses_this_month`,
+             WHERE i.total > COALESCE(p.total_paid, 0) AND ($1::bigint IS NULL OR i.location_id = $1)) AS receivables,
+           (SELECT COALESCE(SUM(total), 0) FROM purchase_orders WHERE status = 'received' AND received_at >= date_trunc('month', CURRENT_DATE) AND ($1::bigint IS NULL OR location_id = $1)) AS purchases_this_month,
+           (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE expense_date >= date_trunc('month', CURRENT_DATE) AND ($1::bigint IS NULL OR location_id = $1)) AS expenses_this_month`,
+        [request.locationScope],
       ),
       pool.query(
         `SELECT p.id, p.amount, p.payment_date::text, p.method, i.invoice_number,
                 so.order_number, COALESCE(i.customer_name, so.customer_name) AS customer_name
          FROM payments p LEFT JOIN invoices i ON i.id = p.invoice_id
          LEFT JOIN sales_orders so ON so.id = p.sales_order_id
+         WHERE ($1::bigint IS NULL OR COALESCE(i.location_id, so.location_id) = $1)
          ORDER BY p.payment_date DESC, p.created_at DESC LIMIT 50`,
+        [request.locationScope],
       ),
       pool.query(
         `SELECT e.id, e.description, e.category, e.amount, e.expense_date::text, e.payment_method, s.name AS supplier_name
          FROM expenses e LEFT JOIN suppliers s ON s.id = e.supplier_id
+         WHERE ($1::bigint IS NULL OR e.location_id = $1)
          ORDER BY e.expense_date DESC, e.created_at DESC LIMIT 50`,
+        [request.locationScope],
       ),
     ])
     return response.json({ summary: summary.rows[0], payments: payments.rows, expenses: expenses.rows })
@@ -1228,33 +1293,42 @@ app.get('/api/finance', async (_request, response) => {
   }
 })
 
-app.get('/api/reports', async (_request, response) => {
+app.get('/api/reports', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   try {
     const [summary, monthly, lowStock, topProducts] = await Promise.all([
       pool.query(
         `SELECT
-           (SELECT COUNT(*) FROM sales_orders WHERE order_date >= date_trunc('month', CURRENT_DATE)) AS orders_this_month,
-           (SELECT COALESCE(SUM(total), 0) FROM invoices WHERE issue_date >= date_trunc('month', CURRENT_DATE)) AS invoiced_this_month,
-           (SELECT COALESCE(SUM(amount), 0) FROM payments WHERE payment_date >= date_trunc('month', CURRENT_DATE)) AS received_this_month,
-           (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE expense_date >= date_trunc('month', CURRENT_DATE)) AS expenses_this_month,
-           (SELECT COUNT(*) FROM products WHERE stock <= low_stock_threshold) AS low_stock_count`,
+           (SELECT COUNT(*) FROM sales_orders WHERE order_date >= date_trunc('month', CURRENT_DATE) AND ($1::bigint IS NULL OR location_id = $1)) AS orders_this_month,
+           (SELECT COALESCE(SUM(total), 0) FROM invoices WHERE issue_date >= date_trunc('month', CURRENT_DATE) AND ($1::bigint IS NULL OR location_id = $1)) AS invoiced_this_month,
+           (SELECT COALESCE(SUM(p.amount), 0) FROM payments p LEFT JOIN invoices i ON i.id = p.invoice_id LEFT JOIN sales_orders so ON so.id = p.sales_order_id
+            WHERE p.payment_date >= date_trunc('month', CURRENT_DATE) AND ($1::bigint IS NULL OR COALESCE(i.location_id, so.location_id) = $1)) AS received_this_month,
+           (SELECT COALESCE(SUM(amount), 0) FROM expenses WHERE expense_date >= date_trunc('month', CURRENT_DATE) AND ($1::bigint IS NULL OR location_id = $1)) AS expenses_this_month,
+           (SELECT COUNT(*) FROM products p CROSS JOIN locations l LEFT JOIN location_stock ls ON ls.product_id = p.id AND ls.location_id = l.id
+            WHERE l.active AND ($1::bigint IS NULL OR l.id = $1) AND COALESCE(ls.quantity, 0) <= p.low_stock_threshold) AS low_stock_count`,
+        [request.locationScope],
       ),
       pool.query(
         `SELECT to_char(month, 'YYYY-MM') AS month,
-                COALESCE((SELECT SUM(i.total) FROM invoices i WHERE date_trunc('month', i.issue_date) = month), 0) AS invoiced,
-                COALESCE((SELECT SUM(p.amount) FROM payments p WHERE date_trunc('month', p.payment_date) = month), 0) AS received,
-                COALESCE((SELECT SUM(e.amount) FROM expenses e WHERE date_trunc('month', e.expense_date) = month), 0) AS expenses
+                COALESCE((SELECT SUM(i.total) FROM invoices i WHERE date_trunc('month', i.issue_date) = month AND ($1::bigint IS NULL OR i.location_id = $1)), 0) AS invoiced,
+                COALESCE((SELECT SUM(p.amount) FROM payments p LEFT JOIN invoices i ON i.id = p.invoice_id LEFT JOIN sales_orders so ON so.id = p.sales_order_id
+                  WHERE date_trunc('month', p.payment_date) = month AND ($1::bigint IS NULL OR COALESCE(i.location_id, so.location_id) = $1)), 0) AS received,
+                COALESCE((SELECT SUM(e.amount) FROM expenses e WHERE date_trunc('month', e.expense_date) = month AND ($1::bigint IS NULL OR e.location_id = $1)), 0) AS expenses
          FROM generate_series(date_trunc('month', CURRENT_DATE) - interval '5 months', date_trunc('month', CURRENT_DATE), interval '1 month') AS months(month)
          ORDER BY month`,
+        [request.locationScope],
       ),
-      pool.query('SELECT id, name, sku, stock, low_stock_threshold, price, image_url FROM products WHERE stock <= low_stock_threshold ORDER BY stock, name LIMIT 50'),
+      pool.query(`SELECT p.id, p.name, p.sku, COALESCE(ls.quantity, 0) AS stock, p.low_stock_threshold, p.price, p.image_url, l.id AS location_id, l.name AS location_name
+        FROM products p CROSS JOIN locations l LEFT JOIN location_stock ls ON ls.product_id = p.id AND ls.location_id = l.id
+        WHERE l.active AND ($1::bigint IS NULL OR l.id = $1) AND COALESCE(ls.quantity, 0) <= p.low_stock_threshold
+        ORDER BY stock, p.name, l.name LIMIT 50`, [request.locationScope]),
       pool.query(
         `SELECT p.id, p.name, p.sku, p.image_url, SUM(soi.quantity)::integer AS units_sold, SUM(soi.line_total) AS sales_total
          FROM sales_order_items soi JOIN sales_orders so ON so.id = soi.sales_order_id
          JOIN products p ON p.id = soi.product_id
-         WHERE so.status = 'shipped'
+         WHERE so.status = 'shipped' AND ($1::bigint IS NULL OR so.location_id = $1)
          GROUP BY p.id ORDER BY sales_total DESC LIMIT 10`,
+        [request.locationScope],
       ),
     ])
     return response.json({

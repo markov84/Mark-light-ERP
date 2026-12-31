@@ -18,9 +18,12 @@ let invoiceForPayment = null
 let paidCents = 0
 let paymentStatus = null
 let invoiceCounterExhausted = false
+let testActor = { id: 1, role: 'admin', central_location_id: 1 }
+let purchaseForReceipt = null
 class FakePool {
   async query(sql, values) {
-    if (sql.includes('FROM erp_sessions')) return { rowCount: 1, rows: [{ id: 1, role: 'admin' }] }
+    if (sql.includes('FROM erp_sessions')) return { rowCount: 1, rows: [testActor] }
+    if (sql.includes('SELECT id FROM locations')) return Number(values[0]) <= 2 ? { rowCount: 1, rows: [{ id: Number(values[0]) }] } : { rowCount: 0, rows: [] }
     if (sql.includes('FROM customers c')) return { rowCount: mockCustomer ? 1 : 0, rows: mockCustomer ? [mockCustomer] : [] }
     if (sql.includes('INSERT INTO customers') || sql.includes('UPDATE customers SET')) {
       if (sql.includes('UPDATE') && Number(values[8]) !== 1) return { rowCount: 0, rows: [] }
@@ -51,6 +54,9 @@ class FakePool {
           return { rowCount: 1, rows: [{ id: 22, number: 'SO-2026-00022', customer_id, customer_name, notes, is_retail, status: 'pending' }] }
         }
         if (sql.includes('INSERT INTO purchase_orders')) return { rowCount: 1, rows: [{ id: 33, number: 'PO-2026-00033', supplier_id: values[0], status: 'ordered' }] }
+        if (sql.includes('FROM purchase_orders WHERE id')) return purchaseForReceipt ? { rowCount: 1, rows: [purchaseForReceipt] } : { rowCount: 0, rows: [] }
+        if (sql.includes('FROM purchase_order_items WHERE purchase_order_id')) return { rowCount: 1, rows: [{ product_id: 1, quantity: 2 }] }
+        if (sql.includes("UPDATE purchase_orders SET status = 'received'")) return { rowCount: 1, rows: [{ id: 33, status: 'received' }] }
         if (sql.includes('INSERT INTO purchase_order_items')) return { rowCount: 1, rows: [] }
         if (sql.includes('UPDATE purchase_orders SET total')) return { rowCount: 1, rows: [{ total: '25.00' }] }
         if (sql.includes('INSERT INTO sales_order_items')) return { rowCount: 1, rows: [] }
@@ -61,7 +67,11 @@ class FakePool {
         }
         if (sql.includes('FROM sales_orders WHERE id')) return saleForShipment ? { rowCount: 1, rows: [saleForShipment] } : { rowCount: 0, rows: [] }
         if (sql.includes('FROM sales_order_items soi')) return { rowCount: 1, rows: [{ product_id: 1, name: 'Product', quantity: 2, unit_price: 12.5 }] }
-        if (sql.includes('UPDATE products SET stock')) return stockAvailable ? { rowCount: 1, rows: [{ id: 1 }] } : { rowCount: 0, rows: [] }
+        if (sql.includes('FROM locations') && sql.includes('FOR SHARE')) return { rowCount: values[0].length, rows: values[0].map((id) => ({ id })) }
+        if (sql.includes('SELECT id FROM products') && sql.includes('FOR UPDATE')) return { rowCount: 1, rows: [{ id: 1 }] }
+        if (sql.includes('INSERT INTO location_stock')) return { rowCount: 1, rows: [] }
+        if (sql.includes('UPDATE location_stock')) return stockAvailable ? { rowCount: 1, rows: [{ quantity: 3 }] } : { rowCount: 0, rows: [] }
+        if (sql.includes('INSERT INTO stock_transfers')) return { rowCount: 1, rows: [{ id: 5 }] }
         if (sql.includes('UPDATE sales_orders SET status')) { saleForShipment.status = 'shipped'; return { rowCount: 1, rows: [] } }
         if (sql.includes('INSERT INTO stock_movements')) return { rowCount: 1, rows: [] }
         if (sql.includes('SELECT id, total FROM invoices')) return invoiceForPayment ? { rowCount: 1, rows: [invoiceForPayment] } : { rowCount: 0, rows: [] }
@@ -106,10 +116,10 @@ express.application.listen = listen
 await new Promise((resolve) => server.listening ? resolve() : server.once('listening', resolve))
 after(() => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())))
 
-async function request(path, body, method) {
+async function request(path, body, method, extraHeaders = {}) {
   const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
     method: method || (body === undefined ? 'GET' : 'POST'),
-    headers: { 'Content-Type': 'application/json', Cookie: 'mark_light_session=test' },
+    headers: { 'Content-Type': 'application/json', Cookie: 'mark_light_session=test', ...extraHeaders },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
   return { status: response.status, body: await response.json() }
@@ -239,7 +249,7 @@ test('supplemented details are marked as added later and cannot be overwritten',
 })
 
 test('shipping creates VAT-stamped invoice lines and changes stock', async () => {
-  saleForShipment = { id: 1, order_number: 'SO-1', customer_id: 1, customer_name: 'Customer', is_retail: false, status: 'pending', total: '25.00' }
+  saleForShipment = { id: 1, location_id: 1, order_number: 'SO-1', customer_id: 1, customer_name: 'Customer', is_retail: false, status: 'pending', total: '25.00' }
   queries = []
   const result = await request('/api/sales-orders/1/ship', {})
   assert.equal(result.status, 200)
@@ -248,7 +258,7 @@ test('shipping creates VAT-stamped invoice lines and changes stock', async () =>
   assert.match(insertInvoice.sql, /'pending', 20/)
   assertInvoiceNumberingQuery(insertInvoice.sql)
   assert.deepEqual(insertedItems[0], [10, 1, 'Product', 2, 12.5])
-  assert.ok(queries.some((query) => query.sql.includes('UPDATE products SET stock = stock -')))
+  assert.ok(queries.some((query) => query.sql.includes('UPDATE location_stock') && query.values[2] === -2))
   assert.ok(queries.some((query) => query.sql.includes('INSERT INTO stock_movements')))
   assert.equal(queries.at(-1).sql, 'COMMIT')
 })
@@ -289,7 +299,7 @@ test('sales support registered, named and anonymous customers without creating c
 })
 
 test('retail shipping deducts stock without an invoice and cannot be shipped twice', async () => {
-  saleForShipment = { id: 1, order_number: 'SO-2', customer_id: null, customer_name: 'Клиент на дребно', is_retail: true, status: 'pending', total: '25.00' }
+  saleForShipment = { id: 1, location_id: 1, order_number: 'SO-2', customer_id: null, customer_name: 'Клиент на дребно', is_retail: true, status: 'pending', total: '25.00' }
   queries = []
   const result = await request('/api/sales-orders/1/ship', { payment_method: 'card' })
   assert.equal(result.status, 200)
@@ -297,17 +307,17 @@ test('retail shipping deducts stock without an invoice and cannot be shipped twi
   assert.equal(result.body.invoice_number, null)
   assert.equal(queries.some((entry) => entry.sql.includes('INSERT INTO invoices')), false)
   assert.deepEqual(queries.find((entry) => entry.sql.includes('INSERT INTO payments')).values, [1, 'card'])
-  assert.ok(queries.some((entry) => entry.sql.includes('UPDATE products SET stock = stock -')))
+  assert.ok(queries.some((entry) => entry.sql.includes('UPDATE location_stock') && entry.values[2] === -2))
   assert.ok(queries.some((entry) => entry.sql.includes('INSERT INTO stock_movements')))
   assert.equal(queries.at(-1).sql, 'COMMIT')
   queries = []
   assert.equal((await request('/api/sales-orders/1/ship', { payment_method: 'card' })).status, 409)
-  assert.equal(queries.some((entry) => entry.sql.includes('UPDATE products SET stock')), false)
+  assert.equal(queries.some((entry) => entry.sql.includes('UPDATE location_stock')), false)
   assert.equal(queries.at(-1).sql, 'ROLLBACK')
 })
 
 test('insufficient stock rolls back a retail shipment without an invoice', async () => {
-  saleForShipment = { id: 1, order_number: 'SO-3', customer_id: null, customer_name: 'Maria', is_retail: true, status: 'pending', total: '25.00' }
+  saleForShipment = { id: 1, location_id: 1, order_number: 'SO-3', customer_id: null, customer_name: 'Maria', is_retail: true, status: 'pending', total: '25.00' }
   stockAvailable = false
   queries = []
   try {
@@ -318,11 +328,11 @@ test('insufficient stock rolls back a retail shipment without an invoice', async
 })
 
 test('retail shipment requires a supported method and rolls back if recording payment fails', async () => {
-  saleForShipment = { id: 1, order_number: 'SO-4', customer_id: null, customer_name: 'Customer', is_retail: true, status: 'pending', total: '25.00' }
+  saleForShipment = { id: 1, location_id: 1, order_number: 'SO-4', customer_id: null, customer_name: 'Customer', is_retail: true, status: 'pending', total: '25.00' }
   for (const body of [{}, { payment_method: 'bank_transfer' }, { payment_method: {} }]) {
     queries = []
     assert.equal((await request('/api/sales-orders/1/ship', body)).status, 400)
-    assert.equal(queries.some((entry) => entry.sql.includes('UPDATE products SET stock')), false)
+    assert.equal(queries.some((entry) => entry.sql.includes('UPDATE location_stock')), false)
     assert.equal(queries.at(-1).sql, 'ROLLBACK')
   }
   failRetailPayment = true
@@ -357,4 +367,72 @@ test('invoice payments accept partial and full cent amounts and reject overpayme
   assert.equal((await request('/api/invoices/1/payments', { amount: 0.01, method: 'cash' })).status, 409)
   invoiceForPayment = null
   assert.equal((await request('/api/invoices/1/payments', { amount: 1, method: 'cash' })).status, 404)
+})
+
+test('employees cannot select another location or edit shared products', async () => {
+  try {
+    for (const role of ['warehouse', 'sales']) {
+      testActor = { id: 2, role, location_id: 1, central_location_id: 1 }
+      assert.equal((await request('/api/products', {}, 'POST')).status, 403)
+      assert.equal((await request('/api/products', undefined, 'GET', { 'X-ERP-Location': '2' })).status, 403)
+    }
+    testActor = { id: 1, role: 'manager', central_location_id: 1 }
+    assert.equal((await request('/api/products', {}, 'POST', { 'X-ERP-Location': '2' })).status, 400)
+    assert.equal((await request('/api/products', {}, 'POST', { 'X-ERP-Location': '999' })).status, 403)
+  } finally {
+    testActor = { id: 1, role: 'admin', central_location_id: 1 }
+  }
+})
+
+test('receiving a purchase changes only its assigned location and rejects other employees', async () => {
+  purchaseForReceipt = { id: 33, location_id: 2, order_number: 'PO-33', status: 'ordered' }
+  testActor = { id: 2, role: 'warehouse', location_id: 1, central_location_id: 1 }
+  try {
+    queries = []
+    assert.equal((await request('/api/purchases/33/receive', {})).status, 403)
+    assert.equal(queries.some((entry) => entry.sql.includes('UPDATE location_stock')), false)
+    assert.equal(queries.at(-1).sql, 'ROLLBACK')
+    testActor = { id: 3, role: 'warehouse', location_id: 2, central_location_id: 1 }
+    queries = []
+    assert.equal((await request('/api/purchases/33/receive', {})).status, 200)
+    assert.deepEqual(queries.find((entry) => entry.sql.includes('UPDATE location_stock')).values, [2, 1, 2])
+    assert.equal(queries.at(-1).sql, 'COMMIT')
+  } finally {
+    purchaseForReceipt = null
+    testActor = { id: 1, role: 'admin', central_location_id: 1 }
+  }
+})
+
+test('employees cannot ship a sale from a different location', async () => {
+  saleForShipment = { id: 1, location_id: 2, order_number: 'SO-5', customer_id: null, customer_name: 'Customer', is_retail: true, status: 'pending', total: '25.00' }
+  testActor = { id: 2, role: 'sales', location_id: 1, central_location_id: 1 }
+  queries = []
+  try {
+    assert.equal((await request('/api/sales-orders/1/ship', { payment_method: 'cash' })).status, 403)
+    assert.equal(queries.some((entry) => entry.sql.includes('UPDATE location_stock')), false)
+    assert.equal(queries.at(-1).sql, 'ROLLBACK')
+  } finally {
+    saleForShipment = null
+    testActor = { id: 1, role: 'admin', central_location_id: 1 }
+  }
+})
+
+test('a transfer uses the employee location as its source and rolls back on insufficient stock', async () => {
+  testActor = { id: 2, role: 'warehouse', location_id: 1, central_location_id: 1 }
+  const transfer = { product_id: 1, source_id: 2, destination_id: 2, quantity: 2 }
+  try {
+    queries = []
+    assert.equal((await request('/api/stock-transfers', transfer)).status, 201)
+    assert.deepEqual(queries.filter((entry) => entry.sql.includes('UPDATE location_stock')).map((entry) => entry.values), [[1, 1, -2], [2, 1, 2]])
+    assert.equal(queries.filter((entry) => entry.sql.includes('INSERT INTO stock_movements')).length, 2)
+    assert.equal(queries.at(-1).sql, 'COMMIT')
+    stockAvailable = false
+    queries = []
+    assert.equal((await request('/api/stock-transfers', transfer)).status, 409)
+    assert.equal(queries.some((entry) => entry.sql.includes('INSERT INTO stock_transfers')), false)
+    assert.equal(queries.at(-1).sql, 'ROLLBACK')
+  } finally {
+    stockAvailable = true
+    testActor = { id: 1, role: 'admin', central_location_id: 1 }
+  }
 })

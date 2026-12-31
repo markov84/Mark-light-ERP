@@ -13,14 +13,16 @@ import Operations from './Operations'
 import ProductImage from './ProductImage'
 import DataTable from './DataTable'
 import { InvoiceDetails, InvoiceForm, type Invoice } from './Invoices'
+import { apiFetch as fetch, getWorkingLocation, setWorkingLocation } from './api'
 import logo from './assets/mark-light-logo.png'
 
 const RevenueChart = lazy(() => import('./RevenueChart'))
 type Section = 'overview' | 'sales' | 'invoices' | 'customers' | 'products' | 'inventory' | 'purchases' | 'suppliers' | 'finance' | 'reports' | 'users'
 type NavItem = { id: Section; label: string; icon: typeof LayoutDashboard; count?: string }
-type AuthUser = { id: string | number; name: string; email: string; role: 'admin' | 'manager' | 'sales' | 'warehouse' | 'finance' }
+type AuthUser = { id: string | number; name: string; email: string; role: 'admin' | 'manager' | 'sales' | 'warehouse' | 'finance'; location_id?: string | number | null; central_location_id?: string | number | null }
+type Location = { id: string | number; name: string; is_central: boolean }
 type AuthGate = 'checking' | 'setup' | 'login' | 'authenticated' | 'unavailable'
-type Product = { id: string | number; name: string; sku: string; category: string; stock: number; low_stock_threshold: number; price: number; barcode?: string | null; wattage?: number | null; voltage?: string | null; color_temperature?: string | number | null; color?: string | null; warranty_months?: number | null; image_url?: string | null }
+type Product = { id: string | number; name: string; sku: string; category: string; stock: number; low_stock_threshold: number; price: number; locations?: { id: string | number; name: string; stock: number }[]; barcode?: string | null; wattage?: number | null; voltage?: string | null; color_temperature?: string | number | null; color?: string | null; warranty_months?: number | null; image_url?: string | null }
 type Customer = { id: string | number; name: string; company: string; email: string | null; phone: string | null; address?: string | null; eik?: string | null; vat_number?: string | null; mol?: string | null; total_spent: number }
 type ApiState = 'loading' | 'demo' | 'connected' | 'error'
 
@@ -106,6 +108,8 @@ function App() {
   const [imageMaxMb, setImageMaxMb] = useState(5)
   const [authGate, setAuthGate] = useState<AuthGate>('checking')
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null)
+  const [locations, setLocations] = useState<Location[]>([])
+  const [locationId, setLocationId] = useState('')
   const [notice, setNotice] = useState('')
   const [search, setSearch] = useState('')
   const [modal, setModal] = useState(false)
@@ -152,6 +156,18 @@ function App() {
         if (auth.user) {
           const role = auth.user.role
           setSection((current) => roleSections[role].includes(current) ? current : 'overview')
+          const response = await fetch('/api/locations')
+          if (!response.ok) throw new Error('Обектите не могат да бъдат заредени.')
+          const available = await response.json() as Location[]
+          if (!active) return
+          const unrestricted = role === 'admin' || role === 'manager'
+          const desired = unrestricted ? getWorkingLocation() || String(auth.user.central_location_id ?? '') : String(auth.user.location_id ?? '')
+          const selected = available.find((location) => String(location.id) === desired) ||
+            (unrestricted ? available.find((location) => location.is_central) : undefined)
+          if (!selected) throw new Error('Работният обект не е достъпен. Свържете се с администратора.')
+          setWorkingLocation(String(selected.id))
+          setLocationId(String(selected.id))
+          setLocations(available)
         }
         setCurrentUser(auth.user)
         setAuthGate('authenticated')
@@ -201,8 +217,10 @@ function App() {
   }
 
   function canCreate(target: Section) {
-    if (!currentUser || currentUser.role === 'admin' || currentUser.role === 'manager' || currentUser.role === 'warehouse') return true
-    if (currentUser.role === 'sales') return target !== 'products'
+    if (!currentUser || currentUser.role === 'admin' || currentUser.role === 'manager') return true
+    if (target === 'products') return false
+    if (currentUser.role === 'warehouse') return true
+    if (currentUser.role === 'sales') return true
     return target === 'invoices' || target === 'finance'
   }
 
@@ -239,6 +257,9 @@ function App() {
       const response = await fetch('/api/auth/logout', { method: 'POST' })
       if (!response.ok) throw new Error('Изходът не беше извършен.')
       setCurrentUser(null)
+      setWorkingLocation('')
+      setLocationId('')
+      setLocations([])
       setSection('overview')
       setAuthGate('login')
     } catch {
@@ -408,6 +429,7 @@ function App() {
           <div className="topbar-actions">{section !== 'overview' && <label className="searchbox"><Search size={15} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Търси..." aria-label="Търси в текущия раздел" /></label>}<button className="icon-btn theme-toggle" aria-label={theme === 'dark' ? 'Включи светла тема' : 'Включи тъмна тема'} title={theme === 'dark' ? 'Светла тема' : 'Тъмна тема'} onClick={() => setTheme((value) => value === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}</button><div className={`connection-pill ${apiState}`}><span />{apiState === 'connected' ? 'Базата е свързана' : apiState === 'demo' ? 'Демо режим' : apiState === 'error' ? 'Няма връзка' : 'Свързване…'}</div><button className="icon-btn" aria-label="Известия" onClick={() => setNotice('Нямате нови известия.')}><Bell size={18} /><i /></button><div className="top-separator" /><button className="top-avatar" title="Изход" onClick={() => void logout()}>{currentUser?.name.slice(0, 2).toLocaleUpperCase('bg-BG') || 'МК'}</button></div>
         </header>
         <div className="content">
+          {currentUser && locations.length > 0 && <label className="form-field working-location"><span>Работен обект</span><select value={locationId} disabled={!['admin', 'manager'].includes(currentUser.role)} onChange={(event) => { setWorkingLocation(event.target.value); setLocationId(event.target.value); refreshData() }}>{locations.map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label>}
           {notice && <div className={`notice ${apiState === 'error' ? 'notice-error' : ''}`} role="status">{apiState === 'error' && <CircleHelp size={17} />}{notice}<button onClick={() => setNotice('')} aria-label="Затвори"><X size={15} /></button></div>}
           {apiState === 'demo' && <div className="demo-banner"><Sparkles size={16} /><span>Разглеждате примерни данни. Настройте <code>DATABASE_URL</code>, за да свържете фирмената база.</span></div>}
           {apiState === 'error' && <div className="error-banner"><CircleHelp size={17} /><span>Данните не са заредени. Проверете PostgreSQL връзката и презаредете приложението.</span></div>}
@@ -422,8 +444,8 @@ function App() {
           {section === 'products' && <ProductsView products={filteredProducts} onAdd={() => { setEditingProduct(null); setModalError(''); setModal(true) }} onEdit={(product) => { setEditingProduct(product); setModalError(''); setModal(true) }} onPrint={setLabelProduct} canEdit={canCreate('products')} />}
           {section === 'customers' && <CustomersView customers={filteredCustomers} canEdit={canCreate('customers')} onEdit={(customer) => { setEditingCustomer(customer); setModalError(''); setModal(true) }} />}
           {section === 'invoices' && <InvoicesView invoices={filteredInvoices} onDetails={setDetailInvoice} onPay={apiState === 'connected' ? setPaymentInvoice : undefined} />}
-          {['sales', 'inventory', 'purchases', 'suppliers', 'finance', 'reports'].includes(section) && <Operations section={section} apiState={apiState} products={products} customers={customers} search={search} onChanged={refreshData} />}
-          {section === 'users' && <UsersView apiState={apiState} />}
+          {['sales', 'inventory', 'purchases', 'suppliers', 'finance', 'reports'].includes(section) && <Operations key={locationId} section={section} apiState={apiState} products={products} customers={customers} search={search} onChanged={refreshData} locations={locations} locationId={locationId} canManageLocations={Boolean(currentUser && ['admin', 'manager'].includes(currentUser.role))} />}
+          {section === 'users' && <UsersView apiState={apiState} locations={locations} />}
         </div>
         <footer className="footer"><span>© {currentYear} MARK LIGHT LTD</span><span>ERP система <i /> Всички системи работят</span></footer>
       </main>
@@ -510,6 +532,7 @@ function InvoiceTable({ invoices, onPay, onDetails }: { invoices: Invoice[]; onP
   return <DataTable title="Фактури" rows={invoices} rowKey={(row) => row.id} empty="Няма фактури за показване." columns={[
     { label: 'Номер', value: (row) => row.number, render: (row) => <strong className="invoice-no">{row.number}</strong> },
     { label: 'Клиент', value: (row) => row.customer_name },
+    { label: 'Обект', value: (row) => row.location_name || 'Неизвестен' },
     { label: 'Дата', value: (row) => prettyDate(row.issue_date), sortValue: (row) => row.issue_date },
     { label: 'Сума (EUR)', value: (row) => Number(row.total), render: (row) => money(Number(row.total)) },
     { label: 'Статус', value: (row) => ({ paid: 'Платена', pending: 'Изчаква', overdue: 'Просрочена', draft: 'Чернова' }[row.status] || row.status), render: (row) => <Status status={row.status} /> },
@@ -528,13 +551,15 @@ function ProductsView({ products, onAdd, onEdit, onPrint, canEdit }: { products:
       { label: 'Продукт', value: (row) => row.name, render: (row) => <span className="product-cell"><ProductImage className="product-thumb table-product-image" imageUrl={row.image_url} alt={row.name} /><span className="product-cell-details"><strong>{row.name}</strong><small>№ на продукта: {row.sku}</small></span></span> },
       { label: 'Номер на продукта (SKU)', value: (row) => row.sku }, { label: 'Категория', value: (row) => row.category },
       { label: 'Технически данни', value: (row) => [row.wattage ? `${row.wattage}W` : '', row.voltage || '', row.color_temperature ? `${row.color_temperature}K` : '', row.color || '', row.warranty_months ? `${row.warranty_months} мес.` : ''].filter(Boolean).join(' · ') || '—' },
-      { label: 'Наличност', value: (row) => Number(row.stock), render: (row) => <span className={`stock-label ${isLowStock(row) ? 'low' : ''}`}>{row.stock} бр.</span> },
+      { label: 'Общо наличност', value: (row) => Number(row.stock), render: (row) => <span className={`stock-label ${isLowStock(row) ? 'low' : ''}`}>{row.stock} бр.</span> },
+      { label: 'По обекти', value: (row) => row.locations?.map((location) => `${location.name}: ${location.stock} бр.`).join(' · ') || '—' },
       { label: 'Цена (EUR)', value: (row) => Number(row.price), render: (row) => money(Number(row.price)) },
       { label: 'Статус', value: (row) => isLowStock(row) ? 'Ниска наличност' : 'В наличност', render: (row) => <span className={`status-badge ${isLowStock(row) ? 'overdue' : 'paid'}`}>{isLowStock(row) ? 'Ниска наличност' : 'В наличност'}</span> },
     ]} actions={(product) => <div className="product-actions"><button className="row-more edit-product-button" aria-label={`Етикет за ${product.name}`} title="Печат на етикет" onClick={() => onPrint(product)}><Printer size={17} /></button><button className="row-more edit-product-button" aria-label={`Редактирай ${product.name}`} title="Редактирай продукт" disabled={!canEdit} onClick={() => onEdit(product)}><Pencil size={17} /></button></div>}
       renderMobile={(product) => <article className="product-card">
         <div className="product-card-heading"><ProductImage className="product-thumb table-product-image" imageUrl={product.image_url} alt={product.name} /><div><strong>{product.name}</strong><small>№ на продукта: {product.sku}</small></div></div>
         <div className="product-card-details"><span>{product.category}</span><strong>{money(Number(product.price))}</strong><span className={`stock-label ${isLowStock(product) ? 'low' : ''}`}>{product.stock} бр.</span></div>
+        {product.locations && <p>По обекти: {product.locations.map((location) => `${location.name}: ${location.stock} бр.`).join(' · ')}</p>}
         <div className="product-card-actions"><button className="button button-outline" onClick={() => onPrint(product)}><Printer size={16} /> Етикет</button>{canEdit && <button className="button button-outline" onClick={() => onEdit(product)}><Pencil size={16} /> Редактирай</button>}</div>
       </article>} />
     {canEdit && <button className="floating-add" onClick={onAdd}><Plus size={16} /> Нов продукт</button>}
@@ -730,15 +755,16 @@ function AuthScreen({ mode, busy, notice, theme, onThemeToggle, onSubmit, onRetr
   </section></main>
 }
 
-type ManagedUser = { id: string | number; name: string; email: string; role: AuthUser['role']; active: boolean; created_at: string }
+type ManagedUser = { id: string | number; name: string; email: string; role: AuthUser['role']; location_id: string | number | null; active: boolean; created_at: string }
 
-function UsersView({ apiState }: { apiState: ApiState }) {
+function UsersView({ apiState, locations }: { apiState: ApiState; locations: Location[] }) {
   const [users, setUsers] = useState<ManagedUser[]>([])
   const [modal, setModal] = useState(false)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
+  const [isManager, setIsManager] = useState(false)
   useEffect(() => {
     if (apiState !== 'connected') return
     let active = true
@@ -759,7 +785,7 @@ function UsersView({ apiState }: { apiState: ApiState }) {
     setError('')
     try {
       const response = await fetch('/api/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
-        name: form.get('name'), email: form.get('email'), password: form.get('password'), role: form.get('role'),
+        name: form.get('name'), email: form.get('email'), password: form.get('password'), role: form.get('role'), location_id: form.get('location_id'),
       }) })
       const result = await response.json() as { error?: string }
       if (!response.ok) throw new Error(result.error || 'Потребителят не беше създаден.')
@@ -773,18 +799,35 @@ function UsersView({ apiState }: { apiState: ApiState }) {
     }
   }
 
+  async function assignLocation(userId: string | number, assignedLocationId: string) {
+    setError('')
+    setBusy(true)
+    try {
+      const response = await fetch(`/api/users/${userId}/location`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ location_id: assignedLocationId }) })
+      const result = await response.json() as { error?: string }
+      if (!response.ok) throw new Error(result.error || 'Обектът не беше променен.')
+      setNotice('Обектът на потребителя е променен.')
+      setReloadKey((value) => value + 1)
+    } catch (assignError) {
+      setError(assignError instanceof Error ? assignError.message : 'Обектът не беше променен.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   if (apiState !== 'connected') return <section className="panel operations-empty"><h2>Потребители и роли</h2><p>Управлението е налично след свързване с PostgreSQL.</p></section>
   return <section className="panel data-panel users-panel">
-    <div className="data-toolbar"><div><h2>Потребители и роли</h2><p>{users.length} профила · достъпът се проверява при всяка API заявка</p></div><button className="button button-primary small-button" onClick={() => setModal(true)}><Plus size={15} /> Нов потребител</button></div>
+    <div className="data-toolbar"><div><h2>Потребители и роли</h2><p>{users.length} профила · достъпът се проверява при всяка API заявка</p></div><button className="button button-primary small-button" onClick={() => { setIsManager(false); setModal(true) }}><Plus size={15} /> Нов потребител</button></div>
     {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Затвори"><X size={14} /></button></div>}
     {error && <div className="notice notice-error" role="alert">{error}<button onClick={() => setError('')} aria-label="Затвори"><X size={14} /></button></div>}
     <DataTable title="Потребители" rows={users} rowKey={(row) => row.id} empty="Няма добавени профили." columns={[
       { label: 'Потребител', value: (row) => row.name }, { label: 'Имейл', value: (row) => row.email },
       { label: 'Роля', value: (row) => roleLabels[row.role] },
+      { label: 'Работен обект', value: (row) => ['admin', 'manager'].includes(row.role) ? 'Всички' : locations.find((location) => String(location.id) === String(row.location_id))?.name || 'Не е определен', render: (row) => ['admin', 'manager'].includes(row.role) ? 'Всички' : <select aria-label={`Обект на ${row.name}`} value={String(row.location_id || '')} disabled={busy} onChange={(event) => void assignLocation(row.id, event.target.value)}><option value="" disabled>Изберете обект</option>{locations.map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select> },
       { label: 'Статус', value: (row) => row.active ? 'Активен' : 'Неактивен', render: (row) => <span className={`status-badge ${row.active ? 'paid' : 'overdue'}`}>{row.active ? 'Активен' : 'Неактивен'}</span> },
       { label: 'Създаден', value: (row) => prettyDate(row.created_at), sortValue: (row) => row.created_at },
     ]} />
-    {modal && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(false) }}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="user-modal-title"><div className="modal-header"><div><span className="modal-kicker">MARK LIGHT ERP</span><h2 id="user-modal-title">Нов потребител</h2></div><button className="icon-btn" onClick={() => setModal(false)} aria-label="Затвори"><X size={18} /></button></div><form onSubmit={(event) => void submit(event)}><div className="modal-fields"><Field label="Име и фамилия" name="name" minLength={2} maxLength={120} required /><Field label="Имейл" name="email" type="email" required /><Field label="Временна парола" name="password" type="password" minLength={12} maxLength={256} required /><label className="form-field"><span>Роля</span><select name="role" defaultValue="sales"><option value="manager">Мениджър</option><option value="sales">Продажби</option><option value="warehouse">Склад</option><option value="finance">Финанси</option></select></label><small className="auth-help">Минимум 12 символа. Потребителят може да влезе веднага след създаването.</small></div><div className="modal-actions"><button type="button" className="button button-outline" onClick={() => setModal(false)}>Отказ</button><button type="submit" className="button button-primary" disabled={busy}>{busy ? 'Създаване…' : 'Създай профил'}</button></div></form></section></div>}
+    {modal && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(false) }}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="user-modal-title"><div className="modal-header"><div><span className="modal-kicker">MARK LIGHT ERP</span><h2 id="user-modal-title">Нов потребител</h2></div><button className="icon-btn" onClick={() => setModal(false)} aria-label="Затвори"><X size={18} /></button></div><form onSubmit={(event) => void submit(event)}><div className="modal-fields"><Field label="Име и фамилия" name="name" minLength={2} maxLength={120} required /><Field label="Имейл" name="email" type="email" required /><Field label="Временна парола" name="password" type="password" minLength={12} maxLength={256} required /><label className="form-field"><span>Роля</span><select name="role" defaultValue="sales" onChange={(event) => setIsManager(event.target.value === 'manager')}><option value="manager">Мениджър</option><option value="sales">Продажби</option><option value="warehouse">Склад</option><option value="finance">Финанси</option></select></label>{!isManager && <label className="form-field"><span>Работен обект</span><select name="location_id" defaultValue="" required><option value="">Изберете обект</option>{locations.map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select></label>}<small className="auth-help">Минимум 12 символа. Потребителят може да влезе веднага след създаването.</small></div><div className="modal-actions"><button type="button" className="button button-outline" onClick={() => setModal(false)}>Отказ</button><button type="submit" className="button button-primary" disabled={busy}>{busy ? 'Създаване…' : 'Създай профил'}</button></div></form></section></div>}
   </section>
 }
 

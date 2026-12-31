@@ -2,15 +2,17 @@ import { useEffect, useState } from 'react'
 import { Check, Plus, RotateCw, Truck, X } from 'lucide-react'
 import ProductImage from './ProductImage'
 import DataTable from './DataTable'
+import { apiFetch as fetch } from './api'
 
 type Id = string | number
-type Product = { id: Id; name: string; sku: string; stock: number; price: number; image_url?: string | null }
+type Location = { id: Id; name: string; is_central: boolean }
+type Product = { id: Id; name: string; sku: string; stock: number; price: number; image_url?: string | null; locations?: { id: Id; name: string; stock: number }[] }
 type Customer = { id: Id; name: string; company: string }
 type Supplier = { id: Id; name: string; company_name: string | null; email: string | null; phone: string | null; vat_number: string | null; address: string | null }
 type OrderItem = { product_id: Id; product_name: string; sku: string; quantity: number; unit_cost?: number; unit_price?: number; line_total: number }
-type Purchase = { id: Id; number: string; supplier_name: string; status: string; order_date: string; expected_date: string | null; total: number; items: OrderItem[] }
-type SalesOrder = { id: Id; number: string; customer_name: string; is_retail: boolean; status: string; order_date: string; shipped_at: string | null; total: number; invoice_id: Id | null }
-type Movement = { id: Id; product_name: string; product_id: Id; image_url: string | null; sku: string; quantity_change: number; reason: string; reference: string | null; created_at: string }
+type Purchase = { id: Id; number: string; supplier_name: string; status: string; order_date: string; expected_date: string | null; total: number; items: OrderItem[]; location_name: string | null }
+type SalesOrder = { id: Id; number: string; customer_name: string; is_retail: boolean; status: string; order_date: string; shipped_at: string | null; total: number; invoice_id: Id | null; location_name: string | null }
+type Movement = { id: Id; product_name: string; product_id: Id; image_url: string | null; sku: string; quantity_change: number; reason: string; reference: string | null; created_at: string; location_name: string | null }
 type FinanceData = {
   summary: { received_this_month: number; receivables: number; purchases_this_month: number; expenses_this_month: number }
   payments: { id: Id; amount: number; payment_date: string; method: string; invoice_number: string | null; order_number: string | null; customer_name: string }[]
@@ -19,7 +21,7 @@ type FinanceData = {
 type ReportData = {
   summary: { orders_this_month: number; invoiced_this_month: number; received_this_month: number; expenses_this_month: number; low_stock_count: number }
   monthly: { month: string; invoiced: number; received: number; expenses: number }[]
-  low_stock: Product[]
+  low_stock: (Product & { location_id: Id; location_name: string })[]
   top_products: { id: Id; name: string; sku: string; image_url: string | null; units_sold: number; sales_total: number }[]
 }
 type LineDraft = { product_id: string; quantity: number; unit_price: number }
@@ -52,6 +54,9 @@ export default function Operations({
   customers,
   search,
   onChanged,
+  locations,
+  locationId,
+  canManageLocations,
 }: {
   section: string
   apiState: 'loading' | 'demo' | 'connected' | 'error'
@@ -59,6 +64,9 @@ export default function Operations({
   customers: Customer[]
   search: string
   onChanged: () => void
+  locations: Location[]
+  locationId: string
+  canManageLocations: boolean
 }) {
   const [suppliers, setSuppliers] = useState<Supplier[]>([])
   const [purchases, setPurchases] = useState<Purchase[]>([])
@@ -67,6 +75,7 @@ export default function Operations({
   const [finance, setFinance] = useState<FinanceData | null>(null)
   const [reports, setReports] = useState<ReportData | null>(null)
   const [modal, setModal] = useState(false)
+  const [inventoryModal, setInventoryModal] = useState<'location' | 'transfer' | null>(null)
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -185,6 +194,31 @@ export default function Operations({
     }
   }
 
+  async function submitInventory(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const isLocation = inventoryModal === 'location'
+    setBusy(true)
+    setError('')
+    try {
+      await requestJson(isLocation ? '/api/locations' : '/api/stock-transfers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(isLocation
+          ? { name: form.get('name') }
+          : { product_id: Number(form.get('product_id')), destination_id: Number(form.get('destination_id')), quantity: Number(form.get('quantity')) }),
+      })
+      setInventoryModal(null)
+      setNotice(isLocation ? 'Обектът е създаден.' : 'Трансферът е записан.')
+      setReloadKey((value) => value + 1)
+      onChanged()
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : 'Операцията не беше записана.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function completeOrder(order: Purchase | SalesOrder, type: 'purchase' | 'sale', paymentMethod?: string) {
     setBusy(true)
     setError('')
@@ -226,6 +260,10 @@ export default function Operations({
   const visibleSales = sales.filter((order) => matches(order.number, order.customer_name, order.status))
   const visibleMovements = movements.filter((movement) => matches(movement.product_name, movement.sku, movement.reason, movement.reference))
   const stockProduct = products.find((product) => String(product.id) === stockProductId)
+  const localProducts = products.map((product) => ({
+    ...product,
+    stock: product.locations?.find((location) => String(location.id) === locationId)?.stock ?? 0,
+  }))
 
   if (apiState !== 'connected') {
     return <section className="panel operations-empty"><h2>{title}</h2><p>{apiState === 'demo' ? 'Този модул използва транзакционни записи и е наличен след свързване с PostgreSQL.' : 'Изчакайте връзката с базата или проверете настройките на DATABASE_URL.'}</p></section>
@@ -236,19 +274,47 @@ export default function Operations({
       <div><h2>{title}</h2><p>{loading ? 'Зареждане…' : `${section === 'suppliers' ? visibleSuppliers.length : section === 'purchases' ? visiblePurchases.length : section === 'sales' ? visibleSales.length : section === 'inventory' ? visibleMovements.length : ''} записа`}</p></div>
       <div className="operation-actions">
         <button className="button button-outline small-button" onClick={() => setReloadKey((value) => value + 1)} disabled={loading}><RotateCw size={14} /> Обнови</button>
+        {section === 'inventory' && canManageLocations && <button className="button button-outline small-button" onClick={() => { setError(''); setInventoryModal('location') }}><Plus size={15} /> Нов обект</button>}
+        {section === 'inventory' && <button className="button button-outline small-button" onClick={() => { setError(''); setInventoryModal('transfer') }} disabled={!products.length || locations.length < 2}><Truck size={15} /> Прехвърляне</button>}
         {canCreate && <button className="button button-primary small-button" onClick={openModal}><Plus size={15} /> {addLabel}</button>}
       </div>
     </div>
     {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Затвори"><X size={14} /></button></div>}
-    {error && !modal && !retailToComplete && <div className="notice notice-error" role="alert">{error}<button onClick={() => setError('')} aria-label="Затвори"><X size={14} /></button></div>}
+    {error && !modal && !inventoryModal && !retailToComplete && <div className="notice notice-error" role="alert">{error}<button onClick={() => setError('')} aria-label="Затвори"><X size={14} /></button></div>}
     {section === 'suppliers' && <SuppliersTable suppliers={visibleSuppliers} />}
     {section === 'purchases' && <PurchasesTable purchases={visiblePurchases} busy={busy} onReceive={(order) => void completeOrder(order, 'purchase')} />}
     {section === 'sales' && <SalesTable sales={visibleSales} busy={busy} onShip={(order) => { setError(''); if (order.is_retail) setRetailToComplete(order); else void completeOrder(order, 'sale') }} />}
-    {section === 'inventory' && <MovementTable movements={visibleMovements} />}
+    {section === 'inventory' && <>
+      <div className="operation-subheading"><h3>Наличности по обекти</h3></div>
+      <DataTable title="Наличности по обекти" rows={products.filter((product) => matches(product.name, product.sku))} rowKey={(row) => row.id} empty="Няма продукти." columns={[
+        { label: 'Продукт', value: (row) => row.name },
+        { label: 'SKU', value: (row) => row.sku },
+        { label: 'По обекти', value: (row) => row.locations?.map((location) => `${location.name}: ${location.stock} бр.`).join(' · ') || '—' },
+      ]} />
+      <div className="operation-subheading"><h3>Складови движения</h3></div>
+      <MovementTable movements={visibleMovements} />
+    </>}
     {section === 'finance' && finance && <FinanceView finance={finance} search={search} />}
     {section === 'reports' && reports && <ReportsView reports={reports} search={search} />}
     {!loading && section === 'finance' && !finance && <EmptyState text="Няма финансови данни за показване." />}
     {!loading && section === 'reports' && !reports && <EmptyState text="Няма отчети за показване." />}
+    {inventoryModal && <div className="modal-backdrop">
+      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="inventory-action-title">
+        <div className="modal-header"><h2 id="inventory-action-title">{inventoryModal === 'location' ? 'Нов обект' : 'Прехвърляне на стока'}</h2><button className="icon-btn" type="button" disabled={busy} onClick={() => setInventoryModal(null)} aria-label="Затвори"><X size={18} /></button></div>
+        <form onSubmit={(event) => void submitInventory(event)}>
+          <div className="modal-fields">
+            {inventoryModal === 'location' ? <Input label="Име на обекта" name="name" minLength={2} maxLength={120} required /> : <>
+              <p>От: <strong>{locations.find((location) => String(location.id) === locationId)?.name}</strong></p>
+              <Select label="Към обект" name="destination_id" required options={locations.filter((location) => String(location.id) !== locationId).map((location) => [String(location.id), location.name])} />
+              <Select label="Продукт" name="product_id" required options={localProducts.map((product) => [String(product.id), `${product.name} (${product.stock} бр.)`])} />
+              <Input label="Количество" name="quantity" type="number" min="1" step="1" required />
+            </>}
+            {error && <div className="notice notice-error" role="alert">{error}</div>}
+          </div>
+          <div className="modal-actions"><button type="button" className="button button-outline" disabled={busy} onClick={() => setInventoryModal(null)}>Отказ</button><button type="submit" className="button button-primary" disabled={busy}>{busy ? 'Запазване…' : 'Запази'}</button></div>
+        </form>
+      </section>
+    </div>}
     {retailToComplete && <div className="modal-backdrop">
       <section className="modal" role="dialog" aria-modal="true" aria-labelledby="retail-payment-title">
         <div className="modal-header"><div><span className="modal-kicker">{retailToComplete.number}</span><h2 id="retail-payment-title">Завършване на продажба</h2></div><button className="icon-btn" onClick={() => setRetailToComplete(null)} disabled={busy} aria-label="Затвори"><X size={18} /></button></div>
@@ -275,7 +341,7 @@ export default function Operations({
               <div className="field-row"><Input label="ЕИК / ДДС номер" name="vat_number" /><Input label="Адрес" name="address" /></div>
             </>}
             {section === 'inventory' && <>
-              <Select label="Продукт" name="product_id" required value={stockProductId} onChange={(event) => setStockProductId(event.target.value)} options={products.map((p) => [String(p.id), `${p.name} (${p.stock} бр.)`])} />
+              <Select label="Продукт" name="product_id" required value={stockProductId} onChange={(event) => setStockProductId(event.target.value)} options={localProducts.map((p) => [String(p.id), `${p.name} (${p.stock} бр.)`])} />
               {stockProduct && <div className="invoice-note">Продажна цена от каталога: <strong>{money(stockProduct.price)}</strong>. Само за справка; складовата корекция не записва цена.</div>}
               {!products.length && <span className="form-hint">Добавете продукт, преди да направите складова корекция.</span>}
               <div className="field-row"><Input label="Промяна в наличността (+/-)" name="quantity_change" type="number" step="1" required /><Input label="Основание" name="reason" placeholder="Инвентаризация, брак…" required /></div>
@@ -286,7 +352,7 @@ export default function Operations({
               {!suppliers.length && <span className="form-hint">Добавете доставчик, преди да създадете покупка.</span>}
               <Input label="Очаквана дата на доставка" name="expected_date" type="date" />
               <div className="invoice-note">Автоматично се попълва продажната цена от каталога. Проверете и при нужда въведете цената на доставчика.</div>
-              <OrderLines products={products} lines={lines} setLines={setLines} priceLabel="Цена на придобиване (EUR)" />
+              <OrderLines products={localProducts} lines={lines} setLines={setLines} priceLabel="Цена на придобиване (EUR)" />
               <Input label="Бележки" name="notes" />
             </>}
             {section === 'sales' && <>
@@ -298,7 +364,7 @@ export default function Operations({
               {customerMode === 'named' && <Input label="Име на клиента" name="customer_name" maxLength={300} placeholder="Име или описание на клиента" required />}
               {customerMode === 'registered' && <><Select label="Изберете клиент" name="customer_id" required options={customers.map((customer) => [String(customer.id), customer.company || customer.name])} />{!customers.length && <span className="form-hint">Няма регистрирани клиенти. Изберете друг начин или първо добавете клиент.</span>}</>}
               <div className="invoice-note">{customerMode === 'registered' ? 'При изпращане се създава оперативна фактура; плащането се записва отделно.' : 'При завършване продажбата ще намали наличностите и ще запише плащане в брой или с карта, без фактура.'} Системата не издава касов бон.</div>
-              <OrderLines products={products} lines={lines} setLines={setLines} priceLabel="Продажна цена (EUR)" />
+              <OrderLines products={localProducts} lines={lines} setLines={setLines} priceLabel="Продажна цена (EUR)" />
               <Input label="Бележки" name="notes" />
             </>}
             {section === 'finance' && <>
@@ -328,6 +394,7 @@ function SuppliersTable({ suppliers }: { suppliers: Supplier[] }) {
 function PurchasesTable({ purchases, busy, onReceive }: { purchases: Purchase[]; busy: boolean; onReceive: (order: Purchase) => void }) {
   return <DataTable title="Покупки" rows={purchases} rowKey={(row) => row.id} empty="Няма поръчки към доставчици." columns={[
     { label: 'Номер', value: (row) => row.number }, { label: 'Доставчик', value: (row) => row.supplier_name },
+    { label: 'Обект', value: (row) => row.location_name || 'Неизвестен' },
     { label: 'Поръчана', value: (row) => dateLabel(row.order_date), sortValue: (row) => row.order_date },
     { label: 'Очаквана', value: (row) => dateLabel(row.expected_date), sortValue: (row) => row.expected_date },
     { label: 'Стойност (EUR)', value: (row) => Number(row.total), render: (row) => money(row.total) },
@@ -338,6 +405,7 @@ function PurchasesTable({ purchases, busy, onReceive }: { purchases: Purchase[];
 function SalesTable({ sales, busy, onShip }: { sales: SalesOrder[]; busy: boolean; onShip: (order: SalesOrder) => void }) {
   return <DataTable title="Продажби" rows={sales} rowKey={(row) => row.id} empty="Няма поръчки от клиенти." columns={[
     { label: 'Номер', value: (row) => row.number }, { label: 'Клиент', value: (row) => row.customer_name },
+    { label: 'Обект', value: (row) => row.location_name || 'Неизвестен' },
     { label: 'Дата', value: (row) => dateLabel(row.order_date), sortValue: (row) => row.order_date },
     { label: 'Стойност (EUR)', value: (row) => Number(row.total), render: (row) => money(row.total) },
     { label: 'Статус', value: (row) => labels[row.status] || row.status, render: (row) => <span className={`status-badge ${row.status === 'shipped' ? 'paid' : row.status === 'cancelled' ? 'overdue' : 'pending'}`}>{labels[row.status] || row.status}</span> },
@@ -349,6 +417,7 @@ function MovementTable({ movements }: { movements: Movement[] }) {
   return <DataTable title="Складови движения" rows={movements} rowKey={(row) => row.id} empty="Няма складови движения." columns={[
     { label: 'Продукт', value: (row) => row.product_name, render: (row) => <span className="product-cell"><ProductImage className="product-thumb table-product-image" imageUrl={row.image_url} alt={row.product_name} /><strong>{row.product_name}</strong></span> },
     { label: 'SKU', value: (row) => row.sku }, { label: 'Дата', value: (row) => dateLabel(row.created_at), sortValue: (row) => row.created_at },
+    { label: 'Обект', value: (row) => row.location_name || 'Неизвестен' },
     { label: 'Промяна', value: (row) => row.quantity_change, render: (row) => <span className={row.quantity_change > 0 ? 'stock-in' : 'stock-out'}>{row.quantity_change > 0 ? '+' : ''}{row.quantity_change} бр.</span> },
     { label: 'Основание', value: (row) => row.reason }, { label: 'Референция', value: (row) => row.reference },
   ]} />
@@ -401,9 +470,9 @@ function ReportsView({ reports, search }: { reports: ReportData; search: string 
       { label: 'Разходи (EUR)', value: (row) => Number(row.expenses), render: (row) => money(row.expenses) },
     ]} />
     <div className="operation-report-grid">
-      <div><div className="operation-subheading"><h3>Продукти с ниска наличност</h3></div><DataTable title="Ниски наличности" rows={lowStock} rowKey={(row) => row.id} empty="Няма ниски наличности." columns={[
+      <div><div className="operation-subheading"><h3>Продукти с ниска наличност</h3></div><DataTable title="Ниски наличности" rows={lowStock} rowKey={(row) => `${row.id}-${row.location_id}`} empty="Няма ниски наличности." columns={[
         { label: 'Продукт', value: (row) => row.name, render: (row) => <span className="product-cell"><ProductImage className="product-thumb table-product-image" imageUrl={row.image_url} alt={row.name} /><strong>{row.name}</strong></span> },
-        { label: 'SKU', value: (row) => row.sku }, { label: 'Наличност', value: (row) => Number(row.stock) },
+        { label: 'SKU', value: (row) => row.sku }, { label: 'Обект', value: (row) => row.location_name }, { label: 'Наличност', value: (row) => Number(row.stock) },
       ]} /></div>
       <div><div className="operation-subheading"><h3>Най-продавани продукти</h3></div><DataTable title="Най-продавани продукти" rows={topProducts} rowKey={(row) => row.id} empty="Няма завършени продажби." columns={[
         { label: 'Продукт', value: (row) => row.name, render: (row) => <span className="product-cell"><ProductImage className="product-thumb table-product-image" imageUrl={row.image_url} alt={row.name} /><strong>{row.name}</strong></span> },

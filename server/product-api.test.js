@@ -14,14 +14,14 @@ let lastProductQuery
 
 class FakePool {
   async query(sql, values) {
-    if (sql.includes('FROM erp_sessions')) return { rowCount: 1, rows: [{ id: 1, role: 'admin' }] }
+    if (sql.includes('FROM erp_sessions')) return { rowCount: 1, rows: [{ id: 1, role: 'admin', central_location_id: 1 }] }
+    if (sql.includes('SELECT id FROM locations')) return { rowCount: 1, rows: [{ id: 1 }] }
     if (sql.includes('AS low_stock_count')) {
-      assert.match(sql, /stock <= low_stock_threshold/)
+      assert.match(sql, /COALESCE\(ls.quantity, 0\) <= p.low_stock_threshold/)
       return { rows: [{ low_stock_count: [...products.values()].filter((product) => product.stock <= product.low_stock_threshold).length }] }
     }
     if (sql.includes('generate_series') || sql.includes('FROM sales_order_items soi')) return { rows: [] }
-    if (sql.includes('WHERE stock <=')) {
-      assert.match(sql, /stock <= low_stock_threshold/)
+    if (sql.includes('COALESCE(ls.quantity, 0) <= p.low_stock_threshold')) {
       return { rows: [...products.values()].filter((product) => product.stock <= product.low_stock_threshold) }
     }
     if (sql.includes('FROM products')) {
@@ -36,6 +36,14 @@ class FakePool {
     return {
       async query(sql, values) {
         if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) return { rows: [], rowCount: 0 }
+        if (sql.includes('FROM locations') && sql.includes('FOR SHARE')) return { rowCount: 1, rows: [{ id: 1 }] }
+        if (sql.includes('SELECT id FROM products') && sql.includes('FOR UPDATE')) return { rowCount: 1, rows: [{ id: values[0] }] }
+        if (sql.includes('INSERT INTO location_stock')) return { rowCount: 1, rows: [] }
+        if (sql.includes('UPDATE location_stock')) {
+          const product = [...products.values()].find((item) => item.id === values[1])
+          product.stock += values[2]
+          return { rowCount: 1, rows: [{ quantity: product.stock }] }
+        }
         if (sql.includes('INSERT INTO stock_movements')) return { rows: [], rowCount: 1 }
         if (sql.includes('SELECT image_url FROM products')) {
           const product = [...products.values()].find((item) => item.id === values[0])

@@ -17,7 +17,8 @@ const realFetch = globalThis.fetch
 
 pg.Pool = class {
   async query(sql) {
-    if (sql.includes('FROM erp_sessions')) return { rowCount: 1, rows: [{ id: 1, role: 'admin' }] }
+    if (sql.includes('FROM erp_sessions')) return { rowCount: 1, rows: [{ id: 1, role: 'admin', central_location_id: 1 }] }
+    if (sql.includes('SELECT id FROM locations')) return { rowCount: 1, rows: [{ id: 1 }] }
     if (sql.includes('SELECT image_url FROM products')) return { rowCount: 1, rows: [{ image_url: imageUrl }] }
     if (sql === 'SELECT 1') return { rowCount: 1, rows: [{}] }
     throw new Error(`Unexpected pool query: ${sql}`)

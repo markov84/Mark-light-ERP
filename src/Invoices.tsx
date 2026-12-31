@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Plus, Printer, X } from 'lucide-react'
 import logo from './assets/mark-light-logo.png'
+import { apiFetch as fetch } from './api'
 
 type Id = string | number
 type Product = { id: Id; name: string; sku: string; price: number }
@@ -14,6 +15,7 @@ export type Invoice = {
   total: number | string; status: string; vat_rate?: number | string | null
   paid_total?: number | string; balance_due?: number | string; items?: InvoiceItem[]
   document_details?: DocumentDetails | null
+  location_name?: string | null
 }
 type DraftLine = { id: number; product: Product | null; quantity: string; price: string }
 type InvoicePayload = { customer_id: number; due_date: string | null; document_details: DocumentDetails; items: { product_id: number; quantity: number; unit_price: number }[] }

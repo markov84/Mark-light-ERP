@@ -1,0 +1,195 @@
+import { after, test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import express from 'express'
+import pg from 'pg'
+import { PGlite } from '@electric-sql/pglite'
+
+process.env.DATABASE_URL = 'postgresql://test:test@localhost:5432/test'
+process.env.PORT = '0'
+process.env.HOST = '127.0.0.1'
+
+const db = new PGlite()
+await db.exec(await readFile(new URL('../database/schema.sql', import.meta.url), 'utf8'))
+await db.exec("SET mark_light.allow_location_migration = 'approved'")
+await db.exec(await readFile(new URL('../database/locations.sql', import.meta.url), 'utf8'))
+await db.exec(`
+  INSERT INTO locations (code, name) VALUES ('shop', 'Test shop');
+  INSERT INTO erp_users (name, email, password_hash, role, location_id)
+  VALUES ('Admin', 'admin@example.test', 'dummy', 'admin', NULL),
+         ('Warehouse', 'warehouse@example.test', 'dummy', 'warehouse', 2),
+         ('Sales', 'sales@example.test', 'dummy', 'sales', 2),
+         ('Finance', 'finance@example.test', 'dummy', 'finance', 2);
+`)
+for (const [userId, token] of [[1, 'admin-test'], [2, 'warehouse-test'], [3, 'sales-test'], [4, 'finance-test']]) {
+  const hash = createHash('sha256').update(token).digest('hex')
+  await db.query("INSERT INTO erp_sessions (user_id, token_hash, expires_at) VALUES ($1, $2, now() + interval '1 hour')", [userId, hash])
+}
+
+async function query(sql, values) {
+  const result = await db.query(sql, values)
+  return { ...result, rowCount: result.rows.length || result.affectedRows || 0 }
+}
+pg.Pool = class {
+  query(sql, values) { return query(sql, values) }
+  async connect() { return { query, release() {} } }
+}
+
+let server
+const listen = express.application.listen
+express.application.listen = function (...args) {
+  server = listen.apply(this, args)
+  return server
+}
+await import('./index.js')
+express.application.listen = listen
+await new Promise((resolve) => server.listening ? resolve() : server.once('listening', resolve))
+after(async () => {
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
+  await db.close()
+})
+
+async function request(path, { token = 'admin-test', location = 1, method = 'GET', body } = {}) {
+  const response = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+    method,
+    headers: { Cookie: `mark_light_session=${token}`, 'X-ERP-Location': String(location), 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  return { status: response.status, body: await response.json() }
+}
+
+test('location API keeps sales, purchases and transfers in the correct stock', async () => {
+  const product = await request('/api/products', {
+    method: 'POST', body: { name: 'Test product', sku: 'TEST', category: 'Test', stock: 10, price: 5 },
+  })
+  assert.equal(product.status, 201)
+  const productId = Number(product.body.id)
+  const supplier = await request('/api/suppliers', { method: 'POST', body: { name: 'Test supplier' } })
+  assert.equal(supplier.status, 201)
+  const transfer = await request('/api/stock-transfers', {
+    method: 'POST', body: { product_id: productId, destination_id: 2, quantity: 4 },
+  })
+  assert.equal(transfer.status, 201)
+  const worker = { token: 'sales-test', location: 2 }
+  assert.equal((await request('/api/products', { ...worker, location: 1 })).status, 403)
+  assert.equal((await request(`/api/products/${productId}`, { ...worker, method: 'PUT', body: {} })).status, 403)
+
+  const sale = await request('/api/sales-orders', {
+    ...worker, method: 'POST', body: { customer_mode: 'anonymous', items: [{ product_id: productId, quantity: 3, unit_price: 5 }] },
+  })
+  assert.equal(sale.status, 201)
+  assert.equal((await request(`/api/sales-orders/${sale.body.id}/ship`, { ...worker, method: 'POST', body: { payment_method: 'cash' } })).status, 200)
+
+  const warehouse = { token: 'warehouse-test', location: 2 }
+  const purchase = await request('/api/purchases', {
+    ...warehouse, method: 'POST', body: { supplier_id: Number(supplier.body.id), items: [{ product_id: productId, quantity: 2, unit_cost: 3 }] },
+  })
+  assert.equal(purchase.status, 201)
+  assert.equal((await request(`/api/purchases/${purchase.body.id}/receive`, { ...warehouse, method: 'POST', body: {} })).status, 200)
+  let stock = await db.query('SELECT location_id::int, quantity FROM location_stock ORDER BY location_id')
+  assert.deepEqual(stock.rows, [{ location_id: 1, quantity: 6 }, { location_id: 2, quantity: 3 }])
+
+  const oversale = await request('/api/sales-orders', {
+    ...worker, method: 'POST', body: { customer_mode: 'anonymous', items: [{ product_id: productId, quantity: 4, unit_price: 5 }] },
+  })
+  assert.equal(oversale.status, 201)
+  assert.equal((await request(`/api/sales-orders/${oversale.body.id}/ship`, { ...worker, method: 'POST', body: { payment_method: 'cash' } })).status, 409)
+  stock = await db.query('SELECT location_id::int, quantity FROM location_stock ORDER BY location_id')
+  assert.deepEqual(stock.rows, [{ location_id: 1, quantity: 6 }, { location_id: 2, quantity: 3 }])
+  assert.equal((await db.query('SELECT status FROM sales_orders WHERE id = $1', [oversale.body.id])).rows[0].status, 'pending')
+  assert.equal(Number((await db.query('SELECT stock FROM products WHERE id = $1', [productId])).rows[0].stock), 9)
+
+  const secondProduct = await request('/api/products', {
+    method: 'POST', body: { name: 'Other product', sku: 'OTHER', category: 'Test', stock: 0, price: 5 },
+  })
+  assert.equal(secondProduct.status, 201)
+  const partialSale = await request('/api/sales-orders', {
+    ...worker, method: 'POST', body: { customer_mode: 'anonymous', items: [
+      { product_id: productId, quantity: 1, unit_price: 5 },
+      { product_id: Number(secondProduct.body.id), quantity: 1, unit_price: 5 },
+    ] },
+  })
+  assert.equal(partialSale.status, 201)
+  const movementCount = Number((await db.query('SELECT COUNT(*) AS count FROM stock_movements')).rows[0].count)
+  assert.equal((await request(`/api/sales-orders/${partialSale.body.id}/ship`, { ...worker, method: 'POST', body: { payment_method: 'cash' } })).status, 409)
+  assert.equal(Number((await db.query('SELECT quantity FROM location_stock WHERE location_id = 2 AND product_id = $1', [productId])).rows[0].quantity), 3)
+  assert.equal(Number((await db.query('SELECT COUNT(*) AS count FROM stock_movements')).rows[0].count), movementCount)
+  assert.equal((await db.query('SELECT status FROM sales_orders WHERE id = $1', [partialSale.body.id])).rows[0].status, 'pending')
+
+  const centralSale = await request('/api/sales-orders', {
+    method: 'POST', body: { customer_mode: 'anonymous', items: [{ product_id: productId, quantity: 2, unit_price: 5 }] },
+  })
+  assert.equal(centralSale.status, 201)
+  assert.equal((await request(`/api/sales-orders/${centralSale.body.id}/ship`, { method: 'POST', body: { payment_method: 'card' } })).status, 200)
+  const employeeSales = await request('/api/sales-orders', worker)
+  assert.equal(employeeSales.status, 200)
+  assert.deepEqual(employeeSales.body.map((order) => Number(order.id)).sort(), [Number(sale.body.id), Number(oversale.body.id), Number(partialSale.body.id)].sort())
+
+  const finance = await request('/api/finance', { token: 'finance-test', location: 2 })
+  assert.equal(finance.status, 200)
+  assert.equal(Number(finance.body.summary.received_this_month), 15)
+  assert.equal(Number(finance.body.summary.purchases_this_month), 6)
+  const allFinance = await request('/api/finance')
+  assert.equal(allFinance.status, 200)
+  assert.equal(Number(allFinance.body.summary.received_this_month), 25)
+  const reports = await request('/api/reports', worker)
+  assert.equal(reports.status, 200)
+  assert.equal(Number(reports.body.top_products[0].units_sold), 3)
+})
+
+test('only an administrator can assign an active location to employees', async () => {
+  const created = await request('/api/users', {
+    method: 'POST',
+    body: { name: 'Test employee', email: 'employee@example.test', password: 'test-password-123', role: 'warehouse', location_id: 2 },
+  })
+  assert.equal(created.status, 201)
+  assert.equal(Number(created.body.location_id), 2)
+  const users = await request('/api/users')
+  assert.equal(users.status, 200)
+  assert.ok(users.body.some((user) => Number(user.id) === Number(created.body.id) && Number(user.location_id) === 2))
+  assert.equal((await request(`/api/users/${created.body.id}/location`, {
+    token: 'warehouse-test', location: 2, method: 'PUT', body: { location_id: 1 },
+  })).status, 403)
+  assert.equal((await request(`/api/users/${created.body.id}/location`, {
+    method: 'PUT', body: { location_id: 999 },
+  })).status, 404)
+  assert.equal((await request(`/api/users/${created.body.id}/location`, {
+    method: 'PUT', body: { location_id: 1 },
+  })).status, 200)
+  assert.equal(Number((await db.query('SELECT location_id FROM erp_users WHERE id = $1', [created.body.id])).rows[0].location_id), 1)
+})
+
+test('invoices and payments remain scoped to their sale location', async () => {
+  const customer = await request('/api/customers', { method: 'POST', body: { company: 'Test customer' } })
+  assert.equal(customer.status, 201)
+  async function createInvoiceFromSale(token, location) {
+    const sale = await request('/api/sales-orders', {
+      token, location, method: 'POST',
+      body: { customer_mode: 'registered', customer_id: Number(customer.body.id), items: [{ product_id: 1, quantity: 1, unit_price: 5 }] },
+    })
+    assert.equal(sale.status, 201)
+    const shipment = await request(`/api/sales-orders/${sale.body.id}/ship`, { token, location, method: 'POST', body: {} })
+    assert.equal(shipment.status, 200)
+    return Number(shipment.body.invoice_id)
+  }
+  const centralInvoice = await createInvoiceFromSale('admin-test', 1)
+  const shopInvoice = await createInvoiceFromSale('sales-test', 2)
+  const finance = { token: 'finance-test', location: 2 }
+  const listed = await request('/api/invoices', finance)
+  assert.equal(listed.status, 200)
+  assert.deepEqual(listed.body.map((invoice) => Number(invoice.id)), [shopInvoice])
+  assert.equal((await request(`/api/invoices/${centralInvoice}`, finance)).status, 404)
+  assert.equal((await request(`/api/invoices/${centralInvoice}/payments`, {
+    ...finance, method: 'POST', body: { amount: 5, method: 'cash' },
+  })).status, 404)
+  const payment = await request(`/api/invoices/${shopInvoice}/payments`, {
+    ...finance, method: 'POST', body: { amount: 5, method: 'cash' },
+  })
+  assert.equal(payment.status, 201)
+  assert.equal(Number(payment.body.remaining), 0)
+  const invoice = await request(`/api/invoices/${shopInvoice}`, finance)
+  assert.equal(invoice.status, 200)
+  assert.equal(invoice.body.status, 'paid')
+  assert.equal(Number(invoice.body.items[0].unit_price), 5)
+})
