@@ -37,7 +37,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
     let cameraControls: IScannerControls | null = null
     void Promise.all([import('@zxing/browser'), import('@zxing/library')]).then(([
       { BrowserMultiFormatReader },
-      { ChecksumException, DecodeHintType, FormatException, NotFoundException },
+      { BarcodeFormat, ChecksumException, DecodeHintType, FormatException, NotFoundException },
     ]) => {
       if (!active) return
       const video = videoRef.current
@@ -45,9 +45,18 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         setCameraError('Видео прозорецът не е наличен.')
         return
       }
-      const reader = new BrowserMultiFormatReader(new Map([[DecodeHintType.TRY_HARDER, true]]), {
-        delayBetweenScanAttempts: 250,
-      })
+      const reader = new BrowserMultiFormatReader(new Map([[DecodeHintType.POSSIBLE_FORMATS, [
+        BarcodeFormat.EAN_13,
+        BarcodeFormat.EAN_8,
+        BarcodeFormat.UPC_A,
+        BarcodeFormat.UPC_E,
+        BarcodeFormat.CODE_128,
+        BarcodeFormat.CODE_39,
+        BarcodeFormat.CODE_93,
+        BarcodeFormat.ITF,
+        BarcodeFormat.QR_CODE,
+        BarcodeFormat.DATA_MATRIX,
+      ]]]), { delayBetweenScanAttempts: 200 })
       return reader.decodeFromConstraints({
         audio: false,
         video: {
@@ -109,8 +118,11 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
       <section className="modal barcode-camera-modal" role="dialog" aria-modal="true" aria-labelledby="barcode-camera-title">
         <div className="modal-header"><h2 id="barcode-camera-title">Сканиране на QR или баркод</h2><button className="icon-btn" type="button" onClick={() => setCameraOpen(false)} aria-label="Затвори камерата"><X size={18} /></button></div>
         <div className="modal-fields">
-          <video ref={videoRef} className="barcode-camera-preview" autoPlay muted playsInline />
-          <p>Насочете задната камера към кода.</p>
+          <div className="barcode-camera-view">
+            <video ref={videoRef} className="barcode-camera-preview" autoPlay muted playsInline />
+            <div className="barcode-camera-target" aria-hidden="true" />
+          </div>
+          <p>Поставете целия код в рамката, дръжте телефона неподвижно и осигурете добра светлина.</p>
           {cameraError && <div className="notice notice-error" role="alert">{cameraError}</div>}
         </div>
       </section>
