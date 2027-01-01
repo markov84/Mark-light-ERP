@@ -1,4 +1,4 @@
-import { useEffect, useState, type ChangeEvent, type InputHTMLAttributes } from 'react'
+import { useEffect, useState, type ChangeEvent, type InputHTMLAttributes, type ReactNode } from 'react'
 import { Plus } from 'lucide-react'
 import ProductImage from './ProductImage'
 import type { ProductFormLocation, ProductFormRecord } from './ProductFormUtils'
@@ -12,6 +12,7 @@ export default function ProductFormFields({
   canEnterInitialStock = false,
   forceZeroInitialStock = false,
   initialBarcode = '',
+  additionalFields,
   onStockLocationChange,
 }: {
   product: ProductFormRecord | null
@@ -22,6 +23,7 @@ export default function ProductFormFields({
   canEnterInitialStock?: boolean
   forceZeroInitialStock?: boolean
   initialBarcode?: string
+  additionalFields?: ReactNode
   onStockLocationChange?: (locationId: string) => void
 }) {
   const [previewUrl, setPreviewUrl] = useState(product?.image_url || '')
@@ -57,6 +59,7 @@ export default function ProductFormFields({
       <Field label="Име на продукта" name="name" placeholder="Напр. LED панел 60×60" defaultValue={product?.name || ''} required />
       <div className="field-row"><Field label="Номер на продукта (SKU)" name="sku" placeholder="Автоматичен при празно поле" defaultValue={product?.sku || ''} required={Boolean(product)} /><Field label="Категория" name="category" placeholder="Осветление" defaultValue={product?.category || ''} required /></div>
       {!product && <small className="auth-help">Оставете номера празен, за да се генерира автоматично при запазване, или въведете собствен. Номерът е различен от баркода.</small>}
+      {additionalFields}
       {!product && !forceZeroInitialStock && locations.length > 0 && <><label className="form-field"><span>Обект за началната наличност</span>{canSelectStockLocation
         ? <select value={stockLocationId} onChange={(event) => onStockLocationChange?.(event.target.value)} required><option value="" disabled>Изберете обект</option>{locations.map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select>
         : <input value={locations.find((location) => String(location.id) === stockLocationId)?.name || 'Назначеният обект'} readOnly />}</label><small className="auth-help">Началното количество ще се запише директно в този обект.</small></>}

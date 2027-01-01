@@ -892,7 +892,7 @@ export default function Operations({
               </div>
               <Input label="Очаквана дата на доставка" name="expected_date" type="date" />
               <div className="invoice-note">Въведете цената на придобиване от документа на доставчика. Продажната цена в каталога е отделна и не се използва за тази доставка.</div>
-              <OrderLines products={localProducts} lines={lines} setLines={setLines} maxRows={maxOrderRows} priceLabel="Цена на придобиване (EUR)" onScan={(code) => void scanOrderProduct(code)} onCreateProduct={canRegisterProducts ? openPurchaseProductForm : undefined} isPurchase scanBusy={productScanBusy} scanFeedback={scanFeedback} />
+              <OrderLines products={localProducts} lines={lines} setLines={setLines} maxRows={maxOrderRows} priceLabel="Цена на придобиване (EUR)" onScan={(code) => void scanOrderProduct(code)} onCreateProduct={canRegisterProducts ? openPurchaseProductForm : undefined} isPurchase locationId={locationId} scanBusy={productScanBusy} scanFeedback={scanFeedback} />
               <Input label="Бележки" name="notes" />
             </>}
             {section === 'sales' && <>
@@ -904,7 +904,7 @@ export default function Operations({
               {customerMode === 'named' && <Input label="Име на клиента" name="customer_name" maxLength={300} placeholder="Име или описание на клиента" required />}
               {customerMode === 'registered' && <><Select label="Изберете клиент" name="customer_id" required options={customers.map((customer) => [String(customer.id), customer.company || customer.name])} />{!customers.length && <span className="form-hint">Няма регистрирани клиенти. Изберете друг начин или първо добавете клиент.</span>}</>}
               <div className="invoice-note">{customerMode === 'registered' ? 'При изпращане се създава оперативна фактура; плащането се записва отделно.' : 'При завършване продажбата ще намали наличностите и ще запише плащане в брой или с карта, без фактура.'} Системата не издава касов бон.</div>
-              <OrderLines products={localProducts} lines={lines} setLines={setLines} maxRows={maxOrderRows} priceLabel="Продажна цена (EUR)" onScan={(code) => void scanOrderProduct(code)} scanBusy={productScanBusy} scanFeedback={scanFeedback} />
+              <OrderLines products={localProducts} lines={lines} setLines={setLines} maxRows={maxOrderRows} priceLabel="Продажна цена (EUR)" onScan={(code) => void scanOrderProduct(code)} locationId={locationId} scanBusy={productScanBusy} scanFeedback={scanFeedback} />
               <Input label="Бележки" name="notes" />
             </>}
             {section === 'finance' && <>
@@ -950,11 +950,11 @@ export default function Operations({
         <div className="modal-header"><div><span className="modal-kicker">НОВ ПРОДУКТ</span><h2 id="scanned-product-title">Добавяне на продукт към доставка</h2></div><button className="icon-btn" type="button" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode('') }} aria-label="Затвори"><X size={18} /></button></div>
         <form onSubmit={(event) => void submitScannedProduct(event)}>
           <div className="modal-fields">
-            <ProductFormFields product={null} imageMaxMb={imageMaxMb} locations={locations} stockLocationId={locationId} forceZeroInitialStock initialBarcode={pendingProductCode} />
-            <div className="field-row">
-              <Input label="Количество в тази доставка (бр.)" name="purchase_quantity" type="number" min="1" max="1000000" step="1" defaultValue="1" required />
-              <Input label="Цена на придобиване за брой (EUR)" name="purchase_unit_cost" type="number" min="0" max="9999999999.99" step="0.01" placeholder="Цена от документа" required />
-            </div>
+            <ProductFormFields product={null} imageMaxMb={imageMaxMb} locations={locations} stockLocationId={locationId} forceZeroInitialStock initialBarcode={pendingProductCode}
+              additionalFields={<div className="field-row">
+                <Input label="Количество в тази доставка (бр.)" name="purchase_quantity" type="number" min="1" max="1000000" step="1" defaultValue="1" required />
+                <Input label="Цена на придобиване за брой (EUR)" name="purchase_unit_cost" type="number" min="0" max="9999999999.99" step="0.01" placeholder="Цена от документа" required />
+              </div>} />
             <div className="invoice-note">SKU се генерира автоматично. Въведеното количество влиза в реда на доставката; наличността се увеличава едва след „Приеми доставка“.</div>
             {scannedProductError && <div className="notice notice-error" role="alert">{scannedProductError}</div>}
           </div>
@@ -1102,9 +1102,10 @@ function Metric({ label, value }: { label: string; value: string }) {
   return <div className="operation-metric"><span>{label}</span><strong>{value}</strong></div>
 }
 
-function OrderLineProductPicker({ products, selectedId, onChange }: {
+function OrderLineProductPicker({ products, selectedId, locationId, onChange }: {
   products: Product[]
   selectedId: string
+  locationId: string
   onChange: (productId: string) => void
 }) {
   const [query, setQuery] = useState('')
@@ -1117,19 +1118,26 @@ function OrderLineProductPicker({ products, selectedId, onChange }: {
     ),
   )
   const selectedProduct = products.find((product) => String(product.id) === selectedId)
+  const selectedLocation = selectedProduct?.locations?.find((location) => String(location.id) === locationId)
+  const selectedLocationStock = selectedLocation?.stock ?? (selectedProduct?.locations ? 0 : selectedProduct?.stock ?? 0)
 
   return <div className="order-line-product-fields">
     <label className="form-field"><span>Търси по име, категория или код</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Напр. LED плафон или Аплик…" /></label>
     <label className="form-field"><span>Продукт</span><select required value={selectedId} onChange={(event) => onChange(event.target.value)}>
       {!selectedId && <option value="" disabled>Изберете продукт…</option>}
       {selectedProduct && !filteredProducts.includes(selectedProduct) && <option value={selectedId} hidden>{selectedProduct.name} · {selectedProduct.sku}</option>}
-      {filteredProducts.map((product) => <option key={product.id} value={product.id}>{product.name}{product.category ? ` · ${product.category}` : ''} · ${product.barcode || product.sku} · {product.stock} бр.</option>)}
+      {filteredProducts.map((product) => {
+        const locationStock = product.locations?.find((location) => String(location.id) === locationId)?.stock ??
+          (product.locations ? 0 : product.stock)
+        return <option key={product.id} value={product.id}>{product.name}{product.category ? ` · ${product.category}` : ''} · ${product.barcode || product.sku} · {locationStock} бр. в обекта · {product.stock} бр. общо</option>
+      })}
     </select></label>
+    {selectedProduct && <small className="auth-help">Наличност в {selectedLocation?.name || 'текущия обект'}: {selectedLocationStock} бр. · общо във всички обекти: {selectedProduct.stock} бр.</small>}
     {term && !filteredProducts.length && <span className="order-product-empty">Няма съвпадащи продукти. Изчистете търсенето или добавете нов продукт.</span>}
   </div>
 }
 
-function OrderLines({ products, lines, setLines, maxRows, priceLabel, onScan, onCreateProduct, isPurchase = false, scanBusy, scanFeedback }: {
+function OrderLines({ products, lines, setLines, maxRows, priceLabel, onScan, onCreateProduct, isPurchase = false, locationId, scanBusy, scanFeedback }: {
   products: Product[]
   lines: LineDraft[]
   setLines: (lines: LineDraft[]) => void
@@ -1138,6 +1146,7 @@ function OrderLines({ products, lines, setLines, maxRows, priceLabel, onScan, on
   onScan: (code: string) => void
   onCreateProduct?: () => void
   isPurchase?: boolean
+  locationId: string
   scanBusy: boolean
   scanFeedback: { message: string; error: boolean } | null
 }) {
@@ -1151,7 +1160,7 @@ function OrderLines({ products, lines, setLines, maxRows, priceLabel, onScan, on
     <ProductCodeScanner label="Сканирай баркод или QR (или използвай скенер)" disabled={scanBusy} autoFocus onDetected={onScan} />
     {scanFeedback && <div className={`notice ${scanFeedback.error ? 'notice-error' : ''}`} role={scanFeedback.error ? 'alert' : 'status'}>{scanFeedback.message}</div>}
     {lines.map((line, index) => <div className="order-line" key={`${line.product_id}-${index}`}>
-      <div className="order-line-product"><ProductImage className="product-thumb order-product-image" imageUrl={products.find((product) => String(product.id) === line.product_id)?.image_url} alt="Избран продукт" /><OrderLineProductPicker products={products} selectedId={line.product_id} onChange={(productId) => {
+      <div className="order-line-product"><ProductImage className="product-thumb order-product-image" imageUrl={products.find((product) => String(product.id) === line.product_id)?.image_url} alt="Избран продукт" /><OrderLineProductPicker products={products} selectedId={line.product_id} locationId={locationId} onChange={(productId) => {
         const selected = products.find((product) => String(product.id) === productId)
         setLines(lines.map((item, row) => row === index ? { ...item, product_id: productId, unit_price: isPurchase ? 0 : Number(selected?.price ?? 0) } : item))
       }} /></div>
