@@ -178,6 +178,36 @@ test('stock transfer records are printable and scoped to the employee location',
   assert.equal((await request('/api/stock-transfers', { token: 'sales-test', location: 2 })).status, 403)
 })
 
+test('warehouse staff can register a barcode product and look it up without editing catalog items', async () => {
+  const warehouse = { token: 'warehouse-test', location: 2 }
+  const barcode = 'QR-TEST-001'
+  const created = await request('/api/products', {
+    ...warehouse,
+    method: 'POST',
+    body: { name: 'Scanned product', category: 'Test', stock: 0, price: 12.5, barcode, sku: '' },
+  })
+  assert.equal(created.status, 201)
+  assert.equal(created.body.barcode, barcode)
+
+  const exact = await request(`/api/products?code=${encodeURIComponent(barcode)}`, warehouse)
+  assert.equal(exact.status, 200)
+  assert.equal(exact.body.length, 1)
+  assert.equal(Number(exact.body[0].id), Number(created.body.id))
+  assert.equal(Number(exact.body[0].locations.find((location) => Number(location.id) === 2).stock), 0)
+  const search = await request('/api/products?q=QR-TEST-001', warehouse)
+  assert.equal(search.status, 200)
+  assert.ok(search.body.some((product) => Number(product.id) === Number(created.body.id)))
+  const skuLookup = await request(`/api/products?code=${encodeURIComponent(created.body.sku)}`, warehouse)
+  assert.equal(Number(skuLookup.body[0].id), Number(created.body.id))
+  assert.equal((await request('/api/products', {
+    ...warehouse, method: 'POST',
+    body: { name: 'Stock bypass attempt', category: 'Test', stock: 5, price: 12.5, barcode: 'QR-TEST-002', sku: '' },
+  })).status, 403)
+  assert.equal((await request(`/api/products/${created.body.id}`, {
+    ...warehouse, method: 'PUT', body: { name: 'Changed', sku: 'CHANGED', category: 'Test', price: 1 },
+  })).status, 403)
+})
+
 test('only an administrator can assign an active location to employees', async () => {
   const created = await request('/api/users', {
     method: 'POST',

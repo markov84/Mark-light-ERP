@@ -412,7 +412,9 @@ app.use('/api', async (request, response, next) => {
       warehouse: ['products'],
       finance: ['customers', 'products', 'suppliers'],
     }
-    if (readOnlyModules[user.role]?.includes(permission) && request.method !== 'GET') {
+    const warehouseProductRegistration = user.role === 'warehouse' && permission === 'products' &&
+      request.method === 'POST' && request.path === '/products'
+    if (readOnlyModules[user.role]?.includes(permission) && request.method !== 'GET' && !warehouseProductRegistration) {
       return response.status(403).json({ error: 'Тази роля има само права за преглед в модула.' })
     }
     request.erpUser = user
@@ -541,16 +543,24 @@ app.put('/api/users/:id/location', async (request, response) => {
 app.get('/api/products', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   const search = request.query.q
+  const code = request.query.code
   if (search !== undefined && (typeof search !== 'string' || search.length > 100)) {
     return response.status(400).json({ error: 'Търсенето трябва да е до 100 символа.' })
+  }
+  if (code !== undefined && (typeof code !== 'string' || !code.trim() || code.length > 2048)) {
+    return response.status(400).json({ error: 'Въведеният код е невалиден или твърде дълъг.' })
   }
   try {
     const term = search?.trim()
     const fields = `id, name, sku, category, stock, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url,
       COALESCE((SELECT json_agg(json_build_object('id', l.id, 'name', l.name, 'stock', COALESCE(ls.quantity, 0)) ORDER BY l.is_central DESC, l.name)
         FROM locations l LEFT JOIN location_stock ls ON ls.location_id = l.id AND ls.product_id = products.id WHERE l.active), '[]'::json) AS locations`
-    const result = term
-      ? await pool.query(`SELECT ${fields} FROM products WHERE strpos(lower(name), lower($1)) > 0 OR strpos(lower(sku), lower($1)) > 0 ORDER BY name, id LIMIT 50`, [term])
+    const result = code !== undefined
+      ? await pool.query(`SELECT ${fields} FROM products
+          WHERE lower(barcode) = lower($1) OR lower(sku) = lower($1)
+          ORDER BY (lower(barcode) = lower($1)) DESC, name, id LIMIT 50`, [code.trim()])
+      : term
+        ? await pool.query(`SELECT ${fields} FROM products WHERE strpos(lower(name), lower($1)) > 0 OR strpos(lower(sku), lower($1)) > 0 OR strpos(lower(COALESCE(barcode, '')), lower($1)) > 0 ORDER BY name, id LIMIT 50`, [term])
       : await pool.query(`SELECT ${fields} FROM products ORDER BY created_at DESC LIMIT 500`)
     return response.json(result.rows.map(productWithPublicImage))
   } catch (error) {
@@ -562,8 +572,14 @@ app.get('/api/products', async (request, response) => {
 app.post('/api/products', async (request, response) => {
   const { name, sku, category, stock, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url, image_data_url } = request.body ?? {}
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
+  if (barcode != null && (typeof barcode !== 'string' || barcode.length > 2048)) {
+    return response.status(400).json({ error: 'Баркодът трябва да е текст до 2048 символа.' })
+  }
   if (!name?.trim() || (sku != null && typeof sku !== 'string') || !category?.trim() || !Number.isInteger(stock) || stock < 0 || !Number.isFinite(price) || price < 0) {
     return response.status(400).json({ error: 'Попълнете коректно всички задължителни полета.' })
+  }
+  if (request.erpUser.role === 'warehouse' && stock !== 0) {
+    return response.status(403).json({ error: 'Складският служител регистрира нов продукт без начална наличност. Количеството се добавя при приемане на доставката.' })
   }
   if ((wattage != null && (!Number.isFinite(wattage) || wattage < 0)) ||
       (warranty_months != null && (!Number.isInteger(warranty_months) || warranty_months < 0))) {
@@ -610,6 +626,9 @@ app.put('/api/products/:id', async (request, response) => {
   const productId = Number(request.params.id)
   const { name, sku, category, low_stock_threshold, price, barcode, wattage, voltage, color_temperature, color, warranty_months, image_url, image_data_url, remove_image } = request.body ?? {}
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
+  if (barcode != null && (typeof barcode !== 'string' || barcode.length > 2048)) {
+    return response.status(400).json({ error: 'Баркодът трябва да е текст до 2048 символа.' })
+  }
   if (!validId(productId) || !name?.trim() || !sku?.trim() || !category?.trim() || !Number.isFinite(price) || price < 0) {
     return response.status(400).json({ error: 'Попълнете коректно задължителните полета на продукта.' })
   }
@@ -967,7 +986,7 @@ app.get('/api/stock-movements', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   try {
     const result = await pool.query(
-      `SELECT m.id, m.product_id, p.name AS product_name, p.sku, m.quantity_change, m.reason, m.reference, m.created_at::text,
+      `SELECT m.id, m.product_id, p.name AS product_name, p.sku, p.barcode, m.quantity_change, m.reason, m.reference, m.created_at::text,
               l.name AS location_name
              , p.image_url
        FROM stock_movements m JOIN products p ON p.id = m.product_id
@@ -1339,7 +1358,7 @@ app.get('/api/reports', async (request, response) => {
          ORDER BY month`,
         [request.locationScope],
       ),
-      pool.query(`SELECT p.id, p.name, p.sku, COALESCE(ls.quantity, 0) AS stock, p.low_stock_threshold, p.price, p.image_url, l.id AS location_id, l.name AS location_name
+      pool.query(`SELECT p.id, p.name, p.sku, p.barcode, COALESCE(ls.quantity, 0) AS stock, p.low_stock_threshold, p.price, p.image_url, l.id AS location_id, l.name AS location_name
         FROM products p CROSS JOIN locations l LEFT JOIN location_stock ls ON ls.product_id = p.id AND ls.location_id = l.id
         WHERE l.active AND ($1::bigint IS NULL OR l.id = $1) AND COALESCE(ls.quantity, 0) <= p.low_stock_threshold
         ORDER BY stock, p.name, l.name LIMIT 50`, [request.locationScope]),
