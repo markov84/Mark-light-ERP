@@ -2,8 +2,6 @@ import { useEffect, useRef, useState } from 'react'
 import type { IScannerControls } from '@zxing/browser'
 import { Camera, Search, X } from 'lucide-react'
 
-const expectedDecodeErrors = new Set(['NotFoundException', 'FormatException', 'ChecksumException'])
-
 function cameraErrorMessage(error: unknown) {
   if (error instanceof Error && error.name === 'NotAllowedError') return 'Разрешете достъп до камерата в настройките на браузъра.'
   if (error instanceof Error && error.name === 'NotFoundError') return 'Не е намерена камера на устройството.'
@@ -37,7 +35,10 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
     if (!cameraOpen) return
     let active = true
     let cameraControls: IScannerControls | null = null
-    void Promise.all([import('@zxing/browser'), import('@zxing/library')]).then(([{ BrowserMultiFormatReader }, { DecodeHintType }]) => {
+    void Promise.all([import('@zxing/browser'), import('@zxing/library')]).then(([
+      { BrowserMultiFormatReader },
+      { ChecksumException, DecodeHintType, FormatException, NotFoundException },
+    ]) => {
       if (!active) return
       const video = videoRef.current
       if (!video) {
@@ -61,7 +62,10 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
           setCameraOpen(false)
           const detectedCode = result.getText().trim()
           if (detectedCode) onDetectedRef.current(detectedCode)
-        } else if (error && !expectedDecodeErrors.has(error.name)) {
+        } else if (error &&
+          !(error instanceof NotFoundException) &&
+          !(error instanceof FormatException) &&
+          !(error instanceof ChecksumException)) {
           setCameraError(cameraDecodeErrorMessage(error))
         }
       })
