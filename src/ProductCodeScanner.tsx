@@ -3,6 +3,19 @@ import type { IScannerControls } from '@zxing/browser'
 import type { BarcodeFormat as BarcodeFormatType, DecodeHintType as DecodeHintTypeType } from '@zxing/library'
 import { Camera, Search, X } from 'lucide-react'
 
+type NativeBarcodeDetector = {
+  detect: (source: HTMLVideoElement) => Promise<Array<{ rawValue: string }>>
+}
+
+type NativeBarcodeDetectorConstructor = {
+  new(options: { formats: string[] }): NativeBarcodeDetector
+  getSupportedFormats: () => Promise<string[]>
+}
+
+const nativeBarcodeFormats = [
+  'ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'code_93', 'itf', 'qr_code', 'data_matrix',
+]
+
 function cameraErrorMessage(error: unknown) {
   if (error instanceof Error && error.name === 'NotAllowedError') return 'Разрешете достъп до камерата в настройките на браузъра.'
   if (error instanceof Error && error.name === 'NotFoundError') return 'Не е намерена камера на устройството.'
@@ -36,14 +49,31 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
     if (!cameraOpen) return
     let active = true
     let cameraControls: IScannerControls | null = null
-    void Promise.all([import('@zxing/browser'), import('@zxing/library')]).then(([
-      { BrowserMultiFormatReader },
-      { BarcodeFormat, ChecksumException, DecodeHintType, FormatException, NotFoundException },
-    ]) => {
-      if (!active) return
-      const video = videoRef.current
-      if (!video) {
-        setCameraError('Видео прозорецът не е наличен.')
+    let videoStream: MediaStream | null = null
+    let scanTimer: number | null = null
+    let fallbackTimer: number | null = null
+    const videoRefElement = videoRef.current
+    const constraints: MediaStreamConstraints = {
+      audio: false,
+      video: {
+        facingMode: { ideal: 'environment' },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      },
+    }
+
+    if (!videoRefElement) {
+      setCameraError('Видео прозорецът не е наличен.')
+      return
+    }
+    const video: HTMLVideoElement = videoRefElement
+
+    async function startZxing(stream?: MediaStream) {
+      const [{ BrowserMultiFormatReader }, {
+        BarcodeFormat, ChecksumException, DecodeHintType, FormatException, NotFoundException,
+      }] = await Promise.all([import('@zxing/browser'), import('@zxing/library')])
+      if (!active) {
+        stream?.getTracks().forEach((track) => track.stop())
         return
       }
       const hints = new Map<DecodeHintTypeType, boolean | BarcodeFormatType[]>([
@@ -62,14 +92,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         [DecodeHintType.TRY_HARDER, true],
       ])
       const reader = new BrowserMultiFormatReader(hints, { delayBetweenScanAttempts: 200 })
-      return reader.decodeFromConstraints({
-        audio: false,
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-        },
-      }, video, (result, error, controls) => {
+      const callback = (result: { getText: () => string } | undefined, error: Error | undefined, controls: IScannerControls) => {
         if (result && active) {
           active = false
           controls.stop()
@@ -82,21 +105,116 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
           !(error instanceof ChecksumException)) {
           setCameraError(cameraDecodeErrorMessage(error))
         }
-      })
-    }).then((controls) => {
+      }
+      const controls = stream
+        ? await reader.decodeFromStream(stream, video, callback)
+        : await reader.decodeFromConstraints(constraints, video, callback)
       if (!controls) return
       if (active) {
         cameraControls = controls
         controlsRef.current = controls
       } else controls.stop()
-    }).catch((error: unknown) => {
-      if (active) setCameraError(cameraErrorMessage(error))
+    }
+
+    async function startNative(detectorConstructor: NativeBarcodeDetectorConstructor) {
+      const supportedFormats = await detectorConstructor.getSupportedFormats()
+      const formats = nativeBarcodeFormats.filter((format) => supportedFormats.includes(format))
+      if (!formats.length) {
+        await startZxing()
+        return
+      }
+
+      videoStream = await navigator.mediaDevices.getUserMedia(constraints)
+      if (!active) {
+        videoStream.getTracks().forEach((track) => track.stop())
+        return
+      }
+      video.srcObject = videoStream
+      await video.play()
+      if (!active) {
+        videoStream.getTracks().forEach((track) => track.stop())
+        return
+      }
+
+      const detector = new detectorConstructor({ formats })
+      let nativeScanning = true
+      const nativeControls: IScannerControls = {
+        stop: () => {
+          if (scanTimer !== null) window.clearTimeout(scanTimer)
+          if (fallbackTimer !== null) window.clearTimeout(fallbackTimer)
+          videoStream?.getTracks().forEach((track) => track.stop())
+          if (video.srcObject === videoStream) video.srcObject = null
+        },
+      }
+      cameraControls = nativeControls
+      controlsRef.current = nativeControls
+
+      function startZxingFallback() {
+        if (!active || !nativeScanning) return
+        nativeScanning = false
+        if (scanTimer !== null) window.clearTimeout(scanTimer)
+        if (fallbackTimer !== null) window.clearTimeout(fallbackTimer)
+        cameraControls = null
+        controlsRef.current = null
+        void startZxing(videoStream ?? undefined).catch((error: unknown) => {
+          if (active) setCameraError(cameraDecodeErrorMessage(error))
+          videoStream?.getTracks().forEach((track) => track.stop())
+        })
+      }
+
+      fallbackTimer = window.setTimeout(startZxingFallback, 4000)
+
+      async function scanFrame() {
+        if (!active || !nativeScanning) return
+        try {
+          const results = await detector.detect(video)
+          if (!active || !nativeScanning) return
+          const detectedCode = results.find((result) => result.rawValue.trim())?.rawValue.trim()
+          if (detectedCode) {
+            active = false
+            nativeScanning = false
+            nativeControls.stop()
+            setCameraOpen(false)
+            onDetectedRef.current(detectedCode)
+            return
+          }
+          scanTimer = window.setTimeout(() => void scanFrame(), 200)
+        } catch {
+          startZxingFallback()
+        }
+      }
+
+      void scanFrame()
+    }
+
+    const detectorConstructor = (window as Window & { BarcodeDetector?: NativeBarcodeDetectorConstructor }).BarcodeDetector
+    void (async () => {
+      if (detectorConstructor) {
+        try {
+          await startNative(detectorConstructor)
+          return
+        } catch {
+          if (!active) return
+          await startZxing(videoStream ?? undefined)
+          return
+        }
+      }
+      await startZxing()
+    })().catch((error: unknown) => {
+      if (active) {
+        setCameraError(cameraErrorMessage(error))
+        cameraControls?.stop()
+        videoStream?.getTracks().forEach((track) => track.stop())
+      }
     })
 
     return () => {
       active = false
+      if (scanTimer !== null) window.clearTimeout(scanTimer)
+      if (fallbackTimer !== null) window.clearTimeout(fallbackTimer)
       cameraControls?.stop()
       controlsRef.current?.stop()
+      videoStream?.getTracks().forEach((track) => track.stop())
       controlsRef.current = null
     }
   }, [cameraOpen])
