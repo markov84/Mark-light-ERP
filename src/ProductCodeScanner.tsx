@@ -102,7 +102,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
     }
 
     async function startZxing(stream?: MediaStream) {
-      const [{ BrowserMultiFormatReader }, {
+      const [{ BrowserMultiFormatReader, BrowserQRCodeReader }, {
         BarcodeFormat, ChecksumException, DecodeHintType, FormatException, NotFoundException,
       }] = await Promise.all([import('@zxing/browser'), import('@zxing/library')])
       if (!active) {
@@ -141,12 +141,13 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         [DecodeHintType.TRY_HARDER, true],
       ])
       const reader = new BrowserMultiFormatReader(hints)
+      const qrReader = new BrowserQRCodeReader(new Map([[DecodeHintType.TRY_HARDER, true]]))
       const canvas = document.createElement('canvas')
       const context = canvas.getContext('2d', { willReadFrequently: true })
       if (context === null) throw new Error('Не може да се подготви сканирането на кадъра.')
       const canvasContext = context
 
-      setCameraStatus('Резервният скенер търси код в центъра на кадъра...')
+      setCameraStatus('Резервният скенер търси QR код и баркод в центъра на кадъра...')
       const zxingControls: IScannerControls = {
         stop: () => {
           if (scanTimer !== null) window.clearTimeout(scanTimer)
@@ -155,6 +156,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
       }
       cameraControls = zxingControls
       controlsRef.current = zxingControls
+      let scanAttempt = 0
 
       function scanFrame() {
         if (!active) return
@@ -168,25 +170,31 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
             canvas.height = cropHeight
             canvasContext.drawImage(video, cropX, cropY, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight)
 
+            let result
             try {
-              const result = reader.decodeFromCanvas(canvas)
-              const detectedCode = result.getText().trim()
-              if (detectedCode) {
-                active = false
-                zxingControls.stop()
-                setCameraOpen(false)
-                onDetectedRef.current(detectedCode)
-                return
-              }
+              result = qrReader.decodeFromCanvas(canvas)
             } catch (error) {
               if (!(error instanceof NotFoundException) &&
                 !(error instanceof FormatException) &&
-                !(error instanceof ChecksumException)) {
-                active = false
-                setCameraError(cameraDecodeErrorMessage(error))
-                zxingControls.stop()
-                return
+                !(error instanceof ChecksumException)) throw error
+            }
+            scanAttempt += 1
+            if (!result && scanAttempt % 3 === 0) {
+              try {
+                result = reader.decodeFromCanvas(canvas)
+              } catch (error) {
+                if (!(error instanceof NotFoundException) &&
+                  !(error instanceof FormatException) &&
+                  !(error instanceof ChecksumException)) throw error
               }
+            }
+            const detectedCode = result?.getText().trim()
+            if (detectedCode) {
+              active = false
+              zxingControls.stop()
+              setCameraOpen(false)
+              onDetectedRef.current(detectedCode)
+              return
             }
           }
           scanTimer = window.setTimeout(scanFrame, 200)
