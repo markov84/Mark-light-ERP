@@ -68,6 +68,11 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
     }
     const video: HTMLVideoElement = videoRefElement
 
+    function stopVideoStream(stream: MediaStream) {
+      stream.getTracks().forEach((track) => track.stop())
+      if (video.srcObject === stream) video.srcObject = null
+    }
+
     async function startZxing(stream?: MediaStream) {
       const [{ BrowserMultiFormatReader }, {
         BarcodeFormat, ChecksumException, DecodeHintType, FormatException, NotFoundException,
@@ -96,6 +101,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         if (result && active) {
           active = false
           controls.stop()
+          if (stream) stopVideoStream(stream)
           setCameraOpen(false)
           const detectedCode = result.getText().trim()
           if (detectedCode) onDetectedRef.current(detectedCode)
@@ -107,7 +113,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         }
       }
       const controls = stream
-        ? await reader.decodeFromStream(stream, video, callback)
+        ? await reader.decodeFromVideoElement(video, callback)
         : await reader.decodeFromConstraints(constraints, video, callback)
       if (!controls) return
       if (active) {
@@ -142,8 +148,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         stop: () => {
           if (scanTimer !== null) window.clearTimeout(scanTimer)
           if (fallbackTimer !== null) window.clearTimeout(fallbackTimer)
-          videoStream?.getTracks().forEach((track) => track.stop())
-          if (video.srcObject === videoStream) video.srcObject = null
+          if (videoStream) stopVideoStream(videoStream)
         },
       }
       cameraControls = nativeControls
@@ -158,7 +163,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         controlsRef.current = null
         void startZxing(videoStream ?? undefined).catch((error: unknown) => {
           if (active) setCameraError(cameraDecodeErrorMessage(error))
-          videoStream?.getTracks().forEach((track) => track.stop())
+          if (videoStream) stopVideoStream(videoStream)
         })
       }
 
@@ -204,7 +209,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
       if (active) {
         setCameraError(cameraErrorMessage(error))
         cameraControls?.stop()
-        videoStream?.getTracks().forEach((track) => track.stop())
+        if (videoStream) stopVideoStream(videoStream)
       }
     })
 
@@ -214,7 +219,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
       if (fallbackTimer !== null) window.clearTimeout(fallbackTimer)
       cameraControls?.stop()
       controlsRef.current?.stop()
-      videoStream?.getTracks().forEach((track) => track.stop())
+      if (videoStream) stopVideoStream(videoStream)
       controlsRef.current = null
     }
   }, [cameraOpen])
