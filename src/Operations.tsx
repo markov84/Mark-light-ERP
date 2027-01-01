@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { Camera, Check, FileText, Pencil, Plus, Printer, RotateCw, Trash2, Truck, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import ProductImage from './ProductImage'
+import ProductFormFields from './ProductFormFields'
+import { addProductImageToPayload, readProductForm } from './ProductFormUtils'
 import ProductCodeScanner from './ProductCodeScanner'
 import DataTable from './DataTable'
 import { apiFetch as fetch } from './api'
@@ -9,7 +11,7 @@ import logo from './assets/mark-light-logo.png'
 
 type Id = string | number
 type Location = { id: Id; name: string; is_central: boolean }
-type Product = { id: Id; name: string; sku: string; category?: string; barcode?: string | null; stock: number; price: number; image_url?: string | null; locations?: { id: Id; name: string; stock: number }[] }
+type Product = { id: Id; name: string; sku: string; category?: string; barcode?: string | null; stock: number; price: number; low_stock_threshold?: number; wattage?: number | null; voltage?: string | null; color_temperature?: string | number | null; color?: string | null; warranty_months?: number | null; image_url?: string | null; locations?: { id: Id; name: string; stock: number }[] }
 type Customer = { id: Id; name: string; company: string }
 type Supplier = { id: Id; name: string; company_name: string | null; email: string | null; phone: string | null; vat_number: string | null; address: string | null }
 type OrderItem = { product_id: Id; product_name: string; sku: string; quantity: number; unit_cost?: number; unit_price?: number; line_total: number }
@@ -149,6 +151,7 @@ export default function Operations({
   onChanged,
   locations,
   locationId,
+  imageMaxMb,
   canManageLocations,
   canRegisterProducts,
   canManageSuppliers,
@@ -161,6 +164,7 @@ export default function Operations({
   onChanged: () => void
   locations: Location[]
   locationId: string
+  imageMaxMb: number
   canManageLocations: boolean
   canRegisterProducts: boolean
   canManageSuppliers: boolean
@@ -665,28 +669,28 @@ export default function Operations({
   async function submitScannedProduct(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
-    const name = String(form.get('name') || '').trim()
-    const category = String(form.get('category') || '').trim()
-    const barcode = String(form.get('barcode') || '').trim()
-    const price = Number(form.get('price'))
-    if (!name || !category || !Number.isFinite(price) || price < 0) {
-      setScannedProductError('Въведете име, категория и валидна продажна цена.')
+    let submission: ReturnType<typeof readProductForm>
+    try {
+      submission = readProductForm(form, imageMaxMb)
+    } catch (error) {
+      setScannedProductError(error instanceof Error ? error.message : 'Проверете данните за продукта.')
       return
     }
     setScannedProductBusy(true)
     setScannedProductError('')
     try {
+      await addProductImageToPayload(submission)
       const product = await requestJson<Product>('/api/products', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, category, price, barcode, sku: '', stock: 0, low_stock_threshold: 5 }),
+        body: JSON.stringify({ ...submission.body, stock: 0 }),
       })
       cacheScannedProduct(product)
       setLines((current) => {
         const existing = current.find((line) => line.product_id === String(product.id))
         return existing
           ? current.map((line) => line.product_id === String(product.id) ? { ...line, quantity: line.quantity + 1 } : line)
-          : [...current, { product_id: String(product.id), quantity: 1, unit_price: Number(product.price) }]
+          : [...current, { product_id: String(product.id), quantity: 1, unit_price: 0 }]
       })
       setScannedProductModal(false)
       setPendingProductCode('')
@@ -932,15 +936,12 @@ export default function Operations({
       </section>
     </div>}
     {scannedProductModal && <div className="modal-backdrop">
-      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="scanned-product-title">
+      <section className="modal product-modal" role="dialog" aria-modal="true" aria-labelledby="scanned-product-title">
         <div className="modal-header"><div><span className="modal-kicker">НОВ ПРОДУКТ</span><h2 id="scanned-product-title">Добавяне на продукт към доставка</h2></div><button className="icon-btn" type="button" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode('') }} aria-label="Затвори"><X size={18} /></button></div>
         <form onSubmit={(event) => void submitScannedProduct(event)}>
           <div className="modal-fields">
-            <Input label={pendingProductCode ? 'Баркод / QR код' : 'Баркод / QR код (по избор)'} name="barcode" value={pendingProductCode} onChange={(event) => setPendingProductCode(event.currentTarget.value)} readOnly={Boolean(pendingProductCode)} />
-            <Input label="Име на продукта" name="name" maxLength={300} required autoFocus />
-            <Input label="Категория" name="category" maxLength={120} required />
-            <Input label="Продажна цена (EUR)" name="price" type="number" min="0" step="0.01" required />
-            <div className="invoice-note">SKU ще се генерира автоматично. Началната наличност е 0; продуктът ще се добави в тази доставка. Проверете и въведете цената на придобиване от документа.</div>
+            <ProductFormFields product={null} imageMaxMb={imageMaxMb} locations={locations} stockLocationId={locationId} forceZeroInitialStock initialBarcode={pendingProductCode} />
+            <div className="invoice-note">SKU се генерира автоматично. Началната наличност е 0; въведете цената на придобиване в реда на доставката.</div>
             {scannedProductError && <div className="notice notice-error" role="alert">{scannedProductError}</div>}
           </div>
           <div className="modal-actions"><button type="button" className="button button-outline" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode('') }}>Отказ</button><button type="submit" className="button button-primary" disabled={scannedProductBusy}>{scannedProductBusy ? 'Запазване…' : 'Запиши и добави'}</button></div>

@@ -11,6 +11,8 @@ import JsBarcode from 'jsbarcode'
 import './App.css'
 import Operations from './Operations'
 import ProductImage from './ProductImage'
+import ProductFormFields from './ProductFormFields'
+import { addProductImageToPayload, readProductForm } from './ProductFormUtils'
 import DataTable from './DataTable'
 import { InvoiceDetails, InvoiceForm, type Invoice } from './Invoices'
 import { apiFetch as fetch, getWorkingLocation, setWorkingLocation } from './api'
@@ -81,15 +83,6 @@ const prettyDate = (value: string) => new Intl.DateTimeFormat('bg-BG', { day: '2
 const currentYear = new Date().getFullYear()
 const todayLabel = new Intl.DateTimeFormat('bg-BG', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date()).toLocaleUpperCase('bg-BG')
 const isLowStock = (product: Product) => product.stock <= product.low_stock_threshold
-
-function imageFileAsDataUrl(file: File) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Файлът не може да бъде прочетен.'))
-    reader.onerror = () => reject(new Error('Файлът не може да бъде прочетен.'))
-    reader.readAsDataURL(file)
-  })
-}
 
 function App() {
   const [section, setSection] = useState<Section>(() => {
@@ -273,53 +266,22 @@ function App() {
 
   async function submitProductForm(form: FormData) {
     setModalError('')
-    const fileValue = form.get('image_file')
-    const imageFile = fileValue instanceof File && fileValue.size > 0 ? fileValue : null
-    const imageUrl = String(form.get('image_url') || '').trim()
-    const removeImage = form.get('remove_image') === 'on'
-    const rawThreshold = String(form.get('low_stock_threshold') || '').trim()
-    const threshold = Number(rawThreshold)
-    if (!rawThreshold || !Number.isInteger(threshold) || threshold < 0 || threshold > 2147483647) {
-      setModalError('Прагът за ниска наличност трябва да е неотрицателно цяло число.')
-      return
-    }
-    const temperature = String(form.get('color_temperature') || '').trim()
-    if (temperature) {
-      const match = /^(\d{1,10})(?:\s*[-–—]\s*(\d{1,10}))?$/.exec(temperature)
-      if (!match || Number(match[1]) > 2147483647 ||
-          (match[2] !== undefined && (Number(match[2]) > 2147483647 || Number(match[1]) > Number(match[2])))) {
-        setModalError('Въведете валидна цветна температура или нарастващ диапазон, например 2700-6500.')
-        return
-      }
-    }
-    if (imageFile && (imageFile.size > imageMaxMb * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(imageFile.type))) {
-      setModalError(`Изберете PNG, JPEG или WebP изображение с размер до ${imageMaxMb} MB.`)
-      return
-    }
     if (apiState !== 'connected' && apiState !== 'demo') {
       setModalError('Няма връзка с базата данни. Записът не е запазен.')
       return
     }
+    let submission: ReturnType<typeof readProductForm>
+    try {
+      submission = readProductForm(form, imageMaxMb)
+    } catch (error) {
+      setModalError(error instanceof Error ? error.message : 'Проверете данните за продукта.')
+      return
+    }
     setBusy(true)
     try {
-      const body: Record<string, unknown> = {
-        name: form.get('name'),
-        sku: form.get('sku'),
-        category: form.get('category'),
-        low_stock_threshold: threshold,
-        price: Number(form.get('price')),
-        barcode: form.get('barcode'),
-        wattage: form.get('wattage') ? Number(form.get('wattage')) : null,
-        voltage: form.get('voltage'),
-        color_temperature: temperature || null,
-        color: form.get('color'),
-        warranty_months: form.get('warranty_months') ? Number(form.get('warranty_months')) : null,
-      }
-      if (!editingProduct) body.stock = Number(form.get('stock'))
-      const imageDataUrl = imageFile ? await imageFileAsDataUrl(imageFile) : null
-      if (imageDataUrl) body.image_data_url = imageDataUrl
-      else if (removeImage) body.remove_image = true
-      else if (imageUrl) body.image_url = imageUrl
+      await addProductImageToPayload(submission)
+      const { body, threshold, temperature, imageUrl, removeImage } = submission
+      const imageDataUrl = typeof body.image_data_url === 'string' ? body.image_data_url : null
 
       if (apiState === 'demo') {
         const demoImageUrl = imageDataUrl || (removeImage ? null : imageUrl || editingProduct?.image_url || null)
@@ -444,7 +406,7 @@ function App() {
           {section === 'products' && <ProductsView products={filteredProducts} onAdd={() => { setEditingProduct(null); setModalError(''); setModal(true) }} onEdit={(product) => { setEditingProduct(product); setModalError(''); setModal(true) }} onPrint={setLabelProduct} canAdd={canCreate('products')} canEdit={Boolean(currentUser && ['admin', 'manager'].includes(currentUser.role))} />}
           {section === 'customers' && <CustomersView customers={filteredCustomers} canEdit={canCreate('customers')} onEdit={(customer) => { setEditingCustomer(customer); setModalError(''); setModal(true) }} />}
           {section === 'invoices' && <InvoicesView invoices={filteredInvoices} onDetails={setDetailInvoice} onPay={apiState === 'connected' ? setPaymentInvoice : undefined} />}
-          {['sales', 'inventory', 'purchases', 'suppliers', 'finance', 'reports'].includes(section) && <Operations key={locationId} section={section} apiState={apiState} products={products} customers={customers} search={search} onChanged={refreshData} locations={locations} locationId={locationId} canManageLocations={Boolean(currentUser && ['admin', 'manager'].includes(currentUser.role))} canRegisterProducts={Boolean(currentUser && ['admin', 'manager', 'warehouse'].includes(currentUser.role))} canManageSuppliers={Boolean(currentUser && ['admin', 'manager', 'warehouse'].includes(currentUser.role))} />}
+          {['sales', 'inventory', 'purchases', 'suppliers', 'finance', 'reports'].includes(section) && <Operations key={locationId} section={section} apiState={apiState} products={products} customers={customers} search={search} onChanged={refreshData} locations={locations} locationId={locationId} imageMaxMb={imageMaxMb} canManageLocations={Boolean(currentUser && ['admin', 'manager'].includes(currentUser.role))} canRegisterProducts={Boolean(currentUser && ['admin', 'manager', 'warehouse'].includes(currentUser.role))} canManageSuppliers={Boolean(currentUser && ['admin', 'manager', 'warehouse'].includes(currentUser.role))} />}
           {section === 'users' && <UsersView apiState={apiState} locations={locations} />}
         </div>
         <footer className="footer"><span>© {currentYear} MARK LIGHT LTD</span><span>ERP система <i /> Всички системи работят</span></footer>
@@ -657,79 +619,15 @@ function CreateModal({ section, product, customer, imageMaxMb, error, busy, loca
 }) {
   const type = section === 'customers' ? 'customer' : 'product'
   const title = type === 'customer' ? customer ? 'Редактиране на клиент' : 'Нов клиент' : product ? 'Редактиране на продукт' : 'Нов продукт'
-  const [previewUrl, setPreviewUrl] = useState(product?.image_url || '')
-  const [imageError, setImageError] = useState('')
-  useEffect(() => () => {
-    if (previewUrl.startsWith('blob:')) URL.revokeObjectURL(previewUrl)
-  }, [previewUrl])
-
-  function chooseFile(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event.currentTarget.files?.[0]
-    if (!file) return
-    if (file.size > imageMaxMb * 1024 * 1024 || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      setImageError(`Изберете PNG, JPEG или WebP файл до ${imageMaxMb} MB.`)
-      event.currentTarget.value = ''
-      setPreviewUrl(product?.image_url || '')
-      return
-    }
-    setImageError('')
-    const form = event.currentTarget.form
-    const urlInput = form?.elements.namedItem('image_url')
-    if (urlInput instanceof HTMLInputElement) urlInput.value = ''
-    const removeInput = form?.elements.namedItem('remove_image')
-    if (removeInput instanceof HTMLInputElement) removeInput.checked = false
-    setPreviewUrl(URL.createObjectURL(file))
-  }
 
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (imageError) return
     void onSubmit(new FormData(event.currentTarget))
   }
   return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="modal product-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div className="modal-header"><div><span className="modal-kicker">MARK LIGHT ERP</span><h2 id="modal-title">{title}</h2></div><button className="icon-btn" onClick={onClose} aria-label="Затвори"><X size={18} /></button></div>
     <form onSubmit={submit}><div className="modal-fields">
-      {type === 'product' && <>
-        <div className="product-form-grid">
-          <div className="product-form-main">
-            <Field label="Име на продукта" name="name" placeholder="Напр. LED панел 60×60" defaultValue={product?.name || ''} required />
-            <div className="field-row"><Field label="Номер на продукта (SKU)" name="sku" placeholder="Автоматичен при празно поле" defaultValue={product?.sku || ''} required={Boolean(product)} /><Field label="Категория" name="category" placeholder="Осветление" defaultValue={product?.category || ''} required /></div>
-            {!product && <small className="auth-help">Оставете номера празен, за да се генерира автоматично при запазване, или въведете собствен. Номерът е различен от баркода.</small>}
-            {!product && locations.length > 0 && <><label className="form-field"><span>Обект за началната наличност</span>{canSelectStockLocation
-              ? <select value={stockLocationId} onChange={(event) => onStockLocationChange(event.target.value)} required><option value="" disabled>Изберете обект</option>{locations.map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select>
-              : <input value={locations.find((location) => String(location.id) === stockLocationId)?.name || 'Назначеният обект'} readOnly />}</label><small className="auth-help">Началното количество ще се запише директно в този обект.</small></>}
-            <div className="field-row">{product ? <div className="stock-readonly"><span>Наличност</span><strong>{product.stock} бр.</strong><small>Променя се през модула „Склад“.</small></div> : canEnterInitialStock
-              ? <Field label="Начална наличност" name="stock" type="number" min="0" step="1" placeholder="0" required />
-              : <div className="stock-readonly"><span>Начална наличност</span><strong>0 бр.</strong><small>Добавете количество при приемане на доставка.</small><input type="hidden" name="stock" value="0" /></div>}<Field label="Цена (EUR)" name="price" type="number" min="0" step="0.01" placeholder="0.00" defaultValue={product?.price ?? ''} required /></div>
-            <Field label="Праг за ниска наличност (бр.)" name="low_stock_threshold" type="number" min="0" max="2147483647" step="1" defaultValue={product?.low_stock_threshold ?? 5} required />
-            <small className="auth-help">Предупреждение при наличност, равна на или по-малка от този праг.</small>
-            <Field label="Баркод" name="barcode" placeholder="EAN / UPC" defaultValue={product?.barcode || ''} />
-            <div className="field-row"><Field label="Мощност (W)" name="wattage" type="number" min="0" step="0.01" defaultValue={product?.wattage ?? ''} /><Field label="Напрежение" name="voltage" placeholder="12V / 24V / 230V" defaultValue={product?.voltage || ''} /></div>
-            <div className="field-row"><Field label="Цветна температура (K)" name="color_temperature" type="text" maxLength={24} placeholder="Напр. 2700 или 2700-6500" defaultValue={product?.color_temperature ?? ''} /><Field label="Цвят" name="color" placeholder="Черен / бял" defaultValue={product?.color || ''} /></div>
-            <Field label="Гаранция (месеци)" name="warranty_months" type="number" min="0" step="1" defaultValue={product?.warranty_months ?? ''} />
-          </div>
-          <aside className="product-image-editor">
-            <ProductImage className="image-preview" imageUrl={previewUrl} alt="Преглед на снимката на продукта" />
-            <label className="button button-outline file-picker"><Plus size={15} /> Избери от компютъра<input type="file" name="image_file" accept="image/png,image/jpeg,image/webp" onChange={chooseFile} /></label>
-            <Field label="Или HTTPS адрес на изображение" name="image_url" type="url" placeholder="https://example.com/image.jpg" defaultValue={product?.image_url?.startsWith('https://') ? product.image_url : ''} onChange={(event) => {
-              const value = event.currentTarget.value.trim()
-              const form = event.currentTarget.form
-              const fileInput = form?.elements.namedItem('image_file')
-              if (fileInput instanceof HTMLInputElement) fileInput.value = ''
-              const removeInput = form?.elements.namedItem('remove_image')
-              if (removeInput instanceof HTMLInputElement) removeInput.checked = false
-              try {
-                setPreviewUrl(value && new URL(value).protocol === 'https:' ? value : product?.image_url || '')
-              } catch {
-                setPreviewUrl(product?.image_url || '')
-              }
-            }} />
-            <small className="image-help">PNG, JPEG или WebP · максимум {imageMaxMb} MB</small>
-            {product?.image_url && <label className="remove-image-control"><input type="checkbox" name="remove_image" /> Премахни текущата снимка</label>}
-            {imageError && <span className="image-error" role="alert">{imageError}</span>}
-          </aside>
-        </div>
-      </>}
+      {type === 'product' && <ProductFormFields product={product} imageMaxMb={imageMaxMb} locations={locations} stockLocationId={stockLocationId} canSelectStockLocation={canSelectStockLocation} canEnterInitialStock={canEnterInitialStock} onStockLocationChange={onStockLocationChange} />}
       {type === 'customer' && <>
         <Field label="Наименование на фирмата" name="company" placeholder="Име на фирмата" defaultValue={customer?.company || ''} maxLength={300} required />
         <Field label="Адрес за фактуриране" name="address" placeholder="Пълен адрес на фирмата" defaultValue={customer?.address || ''} maxLength={300} />
