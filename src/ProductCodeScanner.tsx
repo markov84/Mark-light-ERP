@@ -12,6 +12,14 @@ type NativeBarcodeDetectorConstructor = {
   getSupportedFormats: () => Promise<string[]>
 }
 
+type CameraTrackCapabilities = MediaTrackCapabilities & {
+  zoom?: { min: number; max: number }
+}
+
+type ZoomTrackConstraint = MediaTrackConstraintSet & {
+  zoom: number
+}
+
 const nativeBarcodeFormats = [
   'ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'code_93', 'itf', 'qr_code', 'data_matrix',
 ]
@@ -37,6 +45,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
   const [code, setCode] = useState('')
   const [cameraOpen, setCameraOpen] = useState(false)
   const [cameraError, setCameraError] = useState('')
+  const [cameraStatus, setCameraStatus] = useState('')
   const videoRef = useRef<HTMLVideoElement>(null)
   const controlsRef = useRef<IScannerControls | null>(null)
   const onDetectedRef = useRef(onDetected)
@@ -73,6 +82,20 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
       if (video.srcObject === stream) video.srcObject = null
     }
 
+    async function applyCameraZoom(stream: MediaStream | null) {
+      const track = stream?.getVideoTracks()[0]
+      if (!track || typeof track.getCapabilities !== 'function') return
+
+      try {
+        const zoom = (track.getCapabilities() as CameraTrackCapabilities).zoom
+        if (!zoom || zoom.max <= Math.max(zoom.min, 1)) return
+        const targetZoom = Math.min(zoom.max, Math.max(zoom.min, 2))
+        await track.applyConstraints({ advanced: [{ zoom: targetZoom } as ZoomTrackConstraint] })
+      } catch (error) {
+        console.warn('Could not apply optional camera zoom for barcode scanning.', error)
+      }
+    }
+
     async function startZxing(stream?: MediaStream) {
       const [{ BrowserMultiFormatReader }, {
         BarcodeFormat, ChecksumException, DecodeHintType, FormatException, NotFoundException,
@@ -97,6 +120,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         [DecodeHintType.TRY_HARDER, true],
       ])
       const reader = new BrowserMultiFormatReader(hints, { delayBetweenScanAttempts: 200 })
+      setCameraStatus('Търсене на QR или баркод с резервния скенер...')
       const callback = (result: { getText: () => string } | undefined, error: Error | undefined, controls: IScannerControls) => {
         if (result && active) {
           active = false
@@ -117,6 +141,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         : await reader.decodeFromConstraints(constraints, video, callback)
       if (!controls) return
       if (active) {
+        if (!stream && video.srcObject instanceof MediaStream) await applyCameraZoom(video.srcObject)
         cameraControls = controls
         controlsRef.current = controls
       } else controls.stop()
@@ -135,6 +160,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         videoStream.getTracks().forEach((track) => track.stop())
         return
       }
+      await applyCameraZoom(videoStream)
       video.srcObject = videoStream
       await video.play()
       if (!active) {
@@ -142,6 +168,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         return
       }
 
+      setCameraStatus('Търсене на QR или баркод...')
       const detector = new detectorConstructor({ formats })
       let nativeScanning = true
       const nativeControls: IScannerControls = {
@@ -159,6 +186,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         nativeScanning = false
         if (scanTimer !== null) window.clearTimeout(scanTimer)
         if (fallbackTimer !== null) window.clearTimeout(fallbackTimer)
+        setCameraStatus('QR/баркодът още не е открит. Опитва се резервният скенер...')
         cameraControls = null
         controlsRef.current = null
         void startZxing(videoStream ?? undefined).catch((error: unknown) => {
@@ -240,7 +268,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         }
       }} autoComplete="off" placeholder="Сканирайте или въведете код" /></label>
       <button type="button" className="button button-outline small-button" disabled={disabled || !code.trim()} onClick={submitCode}><Search size={15} /> Намери</button>
-      <button type="button" className="button button-outline small-button" disabled={disabled} onClick={() => { setCameraError(''); setCameraOpen(true) }}><Camera size={15} /> Камера</button>
+      <button type="button" className="button button-outline small-button" disabled={disabled} onClick={() => { setCameraError(''); setCameraStatus('Стартиране на камерата...'); setCameraOpen(true) }}><Camera size={15} /> Камера</button>
     </div>
     {cameraOpen && <div className="modal-backdrop barcode-camera-backdrop">
       <section className="modal barcode-camera-modal" role="dialog" aria-modal="true" aria-labelledby="barcode-camera-title">
@@ -251,6 +279,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
             <div className="barcode-camera-target" aria-hidden="true" />
           </div>
           <p>Поставете целия код в рамката, дръжте телефона неподвижно и осигурете добра светлина. Ако баркодът е вертикален, завъртете телефона на 90°.</p>
+          {cameraStatus && <p aria-live="polite">{cameraStatus}</p>}
           {cameraError && <div className="notice notice-error" role="alert">{cameraError}</div>}
         </div>
       </section>
