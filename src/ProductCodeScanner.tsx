@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { IScannerControls } from '@zxing/browser'
+import type { BarcodeFormat as BarcodeFormatType, DecodeHintType as DecodeHintTypeType } from '@zxing/library'
 import { Camera, Search, X } from 'lucide-react'
 
 function cameraErrorMessage(error: unknown) {
@@ -45,18 +46,22 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         setCameraError('Видео прозорецът не е наличен.')
         return
       }
-      const reader = new BrowserMultiFormatReader(new Map([[DecodeHintType.POSSIBLE_FORMATS, [
-        BarcodeFormat.EAN_13,
-        BarcodeFormat.EAN_8,
-        BarcodeFormat.UPC_A,
-        BarcodeFormat.UPC_E,
-        BarcodeFormat.CODE_128,
-        BarcodeFormat.CODE_39,
-        BarcodeFormat.CODE_93,
-        BarcodeFormat.ITF,
-        BarcodeFormat.QR_CODE,
-        BarcodeFormat.DATA_MATRIX,
-      ]]]), { delayBetweenScanAttempts: 200 })
+      const hints = new Map<DecodeHintTypeType, boolean | BarcodeFormatType[]>([
+        [DecodeHintType.POSSIBLE_FORMATS, [
+          BarcodeFormat.EAN_13,
+          BarcodeFormat.EAN_8,
+          BarcodeFormat.UPC_A,
+          BarcodeFormat.UPC_E,
+          BarcodeFormat.CODE_128,
+          BarcodeFormat.CODE_39,
+          BarcodeFormat.CODE_93,
+          BarcodeFormat.ITF,
+          BarcodeFormat.QR_CODE,
+          BarcodeFormat.DATA_MATRIX,
+        ]],
+        [DecodeHintType.TRY_HARDER, true],
+      ])
+      const reader = new BrowserMultiFormatReader(hints, { delayBetweenScanAttempts: 200 })
       return reader.decodeFromConstraints({
         audio: false,
         video: {
@@ -122,7 +127,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
             <video ref={videoRef} className="barcode-camera-preview" autoPlay muted playsInline />
             <div className="barcode-camera-target" aria-hidden="true" />
           </div>
-          <p>Поставете целия код в рамката, дръжте телефона неподвижно и осигурете добра светлина.</p>
+          <p>Поставете целия код в рамката, дръжте телефона неподвижно и осигурете добра светлина. Ако баркодът е вертикален, завъртете телефона на 90°.</p>
           {cameraError && <div className="notice notice-error" role="alert">{cameraError}</div>}
         </div>
       </section>
