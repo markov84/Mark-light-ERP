@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Check, Plus, Printer, RotateCw, Truck, X } from 'lucide-react'
+import { Check, Pencil, Plus, Printer, RotateCw, Trash2, Truck, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import ProductImage from './ProductImage'
 import ProductCodeScanner from './ProductCodeScanner'
@@ -81,6 +81,7 @@ export default function Operations({
   locationId,
   canManageLocations,
   canRegisterProducts,
+  canManageSuppliers,
 }: {
   section: string
   apiState: 'loading' | 'demo' | 'connected' | 'error'
@@ -92,6 +93,7 @@ export default function Operations({
   locationId: string
   canManageLocations: boolean
   canRegisterProducts: boolean
+  canManageSuppliers: boolean
 }) {
   const [suppliers, setSuppliers] = useState<Supplier[]>([])
   const [purchases, setPurchases] = useState<Purchase[]>([])
@@ -105,6 +107,8 @@ export default function Operations({
   const [finance, setFinance] = useState<FinanceData | null>(null)
   const [reports, setReports] = useState<ReportData | null>(null)
   const [modal, setModal] = useState(false)
+  const [editingSupplier, setEditingSupplier] = useState<Supplier | null>(null)
+  const [supplierToDelete, setSupplierToDelete] = useState<Supplier | null>(null)
   const [inventoryModal, setInventoryModal] = useState<'location' | 'transfer' | 'stocktake' | null>(null)
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -173,6 +177,7 @@ export default function Operations({
 
   function openModal() {
     setError('')
+    setEditingSupplier(null)
     if (section === 'sales' || section === 'purchases') setLines([])
     if (section === 'inventory') setStockProductId('')
     setScanFeedback(null)
@@ -184,9 +189,11 @@ export default function Operations({
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     let url = ''
+    let method = 'POST'
     let body: Record<string, unknown> = {}
     if (section === 'suppliers') {
-      url = '/api/suppliers'
+      url = editingSupplier ? `/api/suppliers/${editingSupplier.id}` : '/api/suppliers'
+      method = editingSupplier ? 'PUT' : 'POST'
       body = {
         name: form.get('name'),
         company_name: form.get('company_name'),
@@ -229,13 +236,33 @@ export default function Operations({
     setBusy(true)
     setError('')
     try {
-      await requestJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      await requestJson(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       setModal(false)
-      setNotice('Записът е запазен успешно.')
+      setNotice(section === 'suppliers'
+        ? editingSupplier ? 'Данните на доставчика са обновени.' : 'Доставчикът е добавен.'
+        : 'Записът е запазен успешно.')
+      setEditingSupplier(null)
       setReloadKey((value) => value + 1)
       onChanged()
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : 'Записът не беше запазен.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function deleteSupplier(supplier: Supplier) {
+    setBusy(true)
+    setError('')
+    try {
+      await requestJson(`/api/suppliers/${supplier.id}`, { method: 'DELETE' })
+      setSuppliers((current) => current.filter((item) => String(item.id) !== String(supplier.id)))
+      setSupplierToDelete(null)
+      setNotice(`Доставчикът „${supplier.name}“ е изтрит.`)
+      setReloadKey((value) => value + 1)
+      onChanged()
+    } catch (deleteError) {
+      setError(deleteError instanceof Error ? deleteError.message : 'Доставчикът не беше изтрит.')
     } finally {
       setBusy(false)
     }
@@ -346,7 +373,8 @@ export default function Operations({
     }
   }
 
-  const canCreate = ['sales', 'purchases', 'suppliers', 'inventory', 'finance'].includes(section)
+  const canCreate = ['sales', 'purchases', 'inventory', 'finance'].includes(section) ||
+    (section === 'suppliers' && canManageSuppliers)
   const availableProducts = [
     ...products,
     ...scannedProducts.filter((scanned) => !products.some((product) => String(product.id) === String(scanned.id))),
@@ -355,7 +383,7 @@ export default function Operations({
     (section === 'purchases' && !suppliers.length) || (section === 'sales' && customerMode === 'registered' && !customers.length) ||
     (['sales', 'purchases'].includes(section) && !lines.length)
   const title = section === 'sales' ? 'Поръчки от клиенти' : section === 'purchases' ? 'Доставки и приемане' : section === 'suppliers' ? 'Доставчици' : section === 'inventory' ? 'Складови движения' : section === 'finance' ? 'Финансов преглед' : 'Бизнес отчети'
-  const addLabel = section === 'sales' ? 'Нова поръчка' : section === 'purchases' ? 'Нова доставка' : section === 'suppliers' ? 'Нов доставчик' : section === 'inventory' ? 'Корекция на склад' : 'Нов разход'
+  const addLabel = section === 'sales' ? 'Нова поръчка' : section === 'purchases' ? 'Нова доставка' : section === 'suppliers' ? editingSupplier ? 'Редактиране на доставчик' : 'Нов доставчик' : section === 'inventory' ? 'Корекция на склад' : 'Нов разход'
   const supplierOptions: [string, string][] = [
     ['', 'Без доставчик'],
     ...suppliers.map((supplier): [string, string] => [String(supplier.id), supplier.company_name || supplier.name]),
@@ -566,8 +594,8 @@ export default function Operations({
       </div>
     </div>
     {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Затвори"><X size={14} /></button></div>}
-    {error && !modal && !inventoryModal && !retailToComplete && <div className="notice notice-error" role="alert">{error}<button onClick={() => setError('')} aria-label="Затвори"><X size={14} /></button></div>}
-    {section === 'suppliers' && <SuppliersTable suppliers={visibleSuppliers} />}
+    {error && !modal && !inventoryModal && !retailToComplete && !supplierToDelete && <div className="notice notice-error" role="alert">{error}<button onClick={() => setError('')} aria-label="Затвори"><X size={14} /></button></div>}
+    {section === 'suppliers' && <SuppliersTable suppliers={visibleSuppliers} busy={busy} canManage={canManageSuppliers} onEdit={(supplier) => { setError(''); setEditingSupplier(supplier); setModal(true) }} onDelete={(supplier) => { setError(''); setSupplierToDelete(supplier) }} />}
     {section === 'purchases' && <PurchasesTable purchases={visiblePurchases} busy={busy} onReceive={(order) => void completeOrder(order, 'purchase')} />}
     {section === 'sales' && <SalesTable sales={visibleSales} busy={busy} onShip={(order) => { setError(''); if (order.is_retail) setRetailToComplete(order); else void completeOrder(order, 'sale') }} />}
     {section === 'inventory' && <>
@@ -690,16 +718,16 @@ export default function Operations({
         </form>
       </section>
     </div>}
-    {modal && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(false) }}>
+    {modal && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) { setModal(false); setEditingSupplier(null) } }}>
       <section className="modal operation-modal" role="dialog" aria-modal="true" aria-labelledby="operation-modal-title">
-        <div className="modal-header"><div><span className="modal-kicker">MARK LIGHT ERP</span><h2 id="operation-modal-title">{addLabel}</h2></div><button className="icon-btn" onClick={() => setModal(false)} aria-label="Затвори"><X size={18} /></button></div>
+        <div className="modal-header"><div><span className="modal-kicker">MARK LIGHT ERP</span><h2 id="operation-modal-title">{addLabel}</h2></div><button className="icon-btn" onClick={() => { setModal(false); setEditingSupplier(null) }} aria-label="Затвори"><X size={18} /></button></div>
         <form onSubmit={(event) => void submit(event)}>
           <div className="modal-fields">
             {section === 'suppliers' && <>
-              <Input label="Име на доставчик" name="name" required />
-              <Input label="Фирма" name="company_name" />
-              <div className="field-row"><Input label="Имейл" name="email" type="email" /><Input label="Телефон" name="phone" /></div>
-              <div className="field-row"><Input label="ЕИК / ДДС номер" name="vat_number" /><Input label="Адрес" name="address" /></div>
+              <Input label="Име на доставчик" name="name" required defaultValue={editingSupplier?.name ?? ''} />
+              <Input label="Фирма" name="company_name" defaultValue={editingSupplier?.company_name ?? ''} />
+              <div className="field-row"><Input label="Имейл" name="email" type="email" defaultValue={editingSupplier?.email ?? ''} /><Input label="Телефон" name="phone" defaultValue={editingSupplier?.phone ?? ''} /></div>
+              <div className="field-row"><Input label="ЕИК / ДДС номер" name="vat_number" defaultValue={editingSupplier?.vat_number ?? ''} /><Input label="Адрес" name="address" defaultValue={editingSupplier?.address ?? ''} /></div>
             </>}
             {section === 'inventory' && <>
               <ProductCodeScanner label="Сканирай продукт за корекция" disabled={productScanBusy} onDetected={(code) => void scanInventoryProduct(code, true)} />
@@ -739,8 +767,18 @@ export default function Operations({
             </>}
             {error && <div className="notice notice-error" role="alert">{error}</div>}
           </div>
-          <div className="modal-actions"><button type="button" className="button button-outline" onClick={() => setModal(false)}>Отказ</button><button type="submit" className="button button-primary" disabled={busy || missingRequiredChoice}>{busy ? 'Запазване…' : <><Plus size={15} /> Създай</>}</button></div>
+          <div className="modal-actions"><button type="button" className="button button-outline" onClick={() => { setModal(false); setEditingSupplier(null) }}>Отказ</button><button type="submit" className="button button-primary" disabled={busy || missingRequiredChoice}>{busy ? 'Запазване…' : <>{editingSupplier ? <Check size={15} /> : <Plus size={15} />} {editingSupplier ? 'Запази промените' : 'Създай'}</>}</button></div>
         </form>
+      </section>
+    </div>}
+    {supplierToDelete && <div className="modal-backdrop">
+      <section className="modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-supplier-title">
+        <div className="modal-header"><div><span className="modal-kicker">ИЗТРИВАНЕ НА ДОСТАВЧИК</span><h2 id="delete-supplier-title">{supplierToDelete.name}</h2></div><button className="icon-btn" disabled={busy} onClick={() => setSupplierToDelete(null)} aria-label="Затвори"><X size={18} /></button></div>
+        <div className="modal-fields">
+          <p>Доставчикът може да бъде изтрит само ако няма документи за доставка. Връзката към него в историческите разходи ще бъде премахната.</p>
+          {error && <div className="notice notice-error" role="alert">{error}</div>}
+        </div>
+        <div className="modal-actions"><button type="button" className="button button-outline" disabled={busy} onClick={() => { setSupplierToDelete(null); setError('') }}>Отказ</button><button type="button" className="button button-outline" disabled={busy} onClick={() => void deleteSupplier(supplierToDelete)}>{busy ? 'Изтриване…' : <><Trash2 size={15} /> Изтрий доставчика</>}</button></div>
       </section>
     </div>}
     {scannedProductModal && <div className="modal-backdrop">
@@ -762,12 +800,15 @@ export default function Operations({
   </section>
 }
 
-function SuppliersTable({ suppliers }: { suppliers: Supplier[] }) {
+function SuppliersTable({ suppliers, busy, canManage, onEdit, onDelete }: { suppliers: Supplier[]; busy: boolean; canManage: boolean; onEdit: (supplier: Supplier) => void; onDelete: (supplier: Supplier) => void }) {
   return <DataTable title="Доставчици" rows={suppliers} rowKey={(row) => row.id} empty="Няма доставчици за показване." columns={[
     { label: 'Доставчик', value: (row) => row.name }, { label: 'Фирма', value: (row) => row.company_name },
     { label: 'Имейл', value: (row) => row.email }, { label: 'Телефон', value: (row) => row.phone },
     { label: 'ДДС номер', value: (row) => row.vat_number }, { label: 'Адрес', value: (row) => row.address },
-  ]} />
+  ]} actions={canManage ? (row) => <>
+    <button className="button button-outline small-button" disabled={busy} onClick={() => onEdit(row)}><Pencil size={13} /> Редактирай</button>
+    <button className="button button-outline small-button" disabled={busy} onClick={() => onDelete(row)}><Trash2 size={13} /> Изтрий</button>
+  </> : undefined} />
 }
 
 function PurchasesTable({ purchases, busy, onReceive }: { purchases: Purchase[]; busy: boolean; onReceive: (order: Purchase) => void }) {

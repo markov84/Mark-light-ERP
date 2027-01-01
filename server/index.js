@@ -977,20 +977,77 @@ app.get('/api/suppliers', async (_request, response) => {
   }
 })
 
+function supplierFields(body) {
+  const { name, company_name, email, phone, vat_number, address } = body ?? {}
+  const optional = [company_name, email, phone, vat_number, address]
+  if (typeof name !== 'string' || !name.trim() ||
+      optional.some((value) => value != null && typeof value !== 'string')) {
+    throw new HttpError(400, 'Въведете име на доставчик и проверете останалите данни.')
+  }
+  return {
+    name: name.trim(),
+    company_name: company_name?.trim() || '',
+    email: email?.trim() || '',
+    phone: phone?.trim() || '',
+    vat_number: vat_number?.trim() || '',
+    address: address?.trim() || '',
+  }
+}
+
 app.post('/api/suppliers', async (request, response) => {
-  const { name, company_name, email, phone, vat_number, address } = request.body ?? {}
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
-  if (!name?.trim()) return response.status(400).json({ error: 'Името на доставчика е задължително.' })
   try {
+    const fields = supplierFields(request.body)
     const result = await pool.query(
       `INSERT INTO suppliers (name, company_name, email, phone, vat_number, address)
        VALUES ($1, NULLIF($2, ''), NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''))
        RETURNING id, name, company_name, email, phone, vat_number, address, created_at::text`,
-      [name.trim(), company_name?.trim() || '', email?.trim() || '', phone?.trim() || '', vat_number?.trim() || '', address?.trim() || ''],
+      [fields.name, fields.company_name, fields.email, fields.phone, fields.vat_number, fields.address],
     )
     return response.status(201).json(result.rows[0])
   } catch (error) {
     return databaseError(response, error, 'Доставчикът не беше записан.')
+  }
+})
+
+app.put('/api/suppliers/:id', async (request, response) => {
+  const supplierId = Number(request.params.id)
+  if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
+  if (!validId(supplierId)) return response.status(400).json({ error: 'Невалиден доставчик.' })
+  try {
+    const fields = supplierFields(request.body)
+    const result = await pool.query(
+      `UPDATE suppliers
+       SET name = $2, company_name = NULLIF($3, ''), email = NULLIF($4, ''),
+           phone = NULLIF($5, ''), vat_number = NULLIF($6, ''), address = NULLIF($7, ''), updated_at = now()
+       WHERE id = $1
+       RETURNING id, name, company_name, email, phone, vat_number, address, created_at::text`,
+      [supplierId, fields.name, fields.company_name, fields.email, fields.phone, fields.vat_number, fields.address],
+    )
+    if (!result.rowCount) throw new HttpError(404, 'Доставчикът не съществува.')
+    return response.json(result.rows[0])
+  } catch (error) {
+    return databaseError(response, error, 'Промените по доставчика не бяха записани.')
+  }
+})
+
+app.delete('/api/suppliers/:id', async (request, response) => {
+  const supplierId = Number(request.params.id)
+  if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
+  if (!validId(supplierId)) return response.status(400).json({ error: 'Невалиден доставчик.' })
+  try {
+    await transaction(async (client) => {
+      const supplier = await client.query('SELECT id FROM suppliers WHERE id = $1 FOR UPDATE', [supplierId])
+      if (!supplier.rowCount) throw new HttpError(404, 'Доставчикът не съществува.')
+      const purchases = await client.query('SELECT EXISTS (SELECT 1 FROM purchase_orders WHERE supplier_id = $1) AS used', [supplierId])
+      if (purchases.rows[0].used) {
+        throw new HttpError(409, 'Доставчикът е свързан с документи за доставка и не може да бъде изтрит. Можете да редактирате данните му.')
+      }
+      await client.query('DELETE FROM suppliers WHERE id = $1', [supplierId])
+    })
+    return response.json({ id: supplierId })
+  } catch (error) {
+    return databaseError(response, error, 'Доставчикът не беше изтрит.')
   }
 })
 

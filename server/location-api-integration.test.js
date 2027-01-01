@@ -61,6 +61,52 @@ async function request(path, { token = 'admin-test', location = 1, method = 'GET
   return { status: response.status, body: await response.json() }
 }
 
+test('supplier edit and deletion enforce permissions and preserve linked purchase orders', async () => {
+  const created = await request('/api/suppliers', {
+    method: 'POST',
+    body: { name: 'Editable supplier', company_name: 'Old company', email: 'old@example.test' },
+  })
+  assert.equal(created.status, 201)
+  const supplierId = Number(created.body.id)
+  const supplierPath = `/api/suppliers/${supplierId}`
+
+  assert.equal((await request(supplierPath, {
+    token: 'finance-test', method: 'PUT', body: { name: 'Unauthorized edit' },
+  })).status, 403)
+  assert.equal((await request(supplierPath, { token: 'finance-test', method: 'DELETE' })).status, 403)
+  assert.equal((await request(supplierPath, {
+    method: 'PUT', body: { name: '  ', company_name: 'Invalid' },
+  })).status, 400)
+  assert.equal((await request(supplierPath, {
+    token: 'warehouse-test', location: 2, method: 'PUT', body: { name: 'Warehouse edit' },
+  })).status, 200)
+
+  const updated = await request(supplierPath, {
+    method: 'PUT',
+    body: { name: 'Updated supplier', company_name: 'New company', email: 'new@example.test', phone: '123', vat_number: 'BG123', address: 'Sofia' },
+  })
+  assert.equal(updated.status, 200)
+  assert.equal(updated.body.name, 'Updated supplier')
+  assert.equal(updated.body.company_name, 'New company')
+
+  await db.query('INSERT INTO purchase_orders (order_number, supplier_id) VALUES ($1, $2)', ['SUPPLIER-KEEP', supplierId])
+  const blockedDelete = await request(supplierPath, { method: 'DELETE' })
+  assert.equal(blockedDelete.status, 409)
+  assert.match(blockedDelete.body.error, /документи за доставка/i)
+
+  const unused = await request('/api/suppliers', { method: 'POST', body: { name: 'Unused supplier' } })
+  assert.equal(unused.status, 201)
+  await db.query(
+    'INSERT INTO expenses (description, category, amount, supplier_id) VALUES ($1, $2, $3, $4)',
+    ['Historical expense', 'Other', 12, unused.body.id],
+  )
+  const deleted = await request(`/api/suppliers/${unused.body.id}`, { method: 'DELETE' })
+  assert.equal(deleted.status, 200)
+  assert.equal((await db.query('SELECT id FROM suppliers WHERE id = $1', [unused.body.id])).rows.length, 0)
+  assert.equal((await db.query('SELECT supplier_id FROM expenses WHERE description = $1', ['Historical expense'])).rows[0].supplier_id, null)
+  assert.equal((await request(`/api/suppliers/999999`, { method: 'PUT', body: { name: 'Missing supplier' } })).status, 404)
+})
+
 test('location API keeps sales, purchases and transfers in the correct stock', async () => {
   const product = await request('/api/products', {
     method: 'POST', body: { name: 'Test product', sku: 'TEST', category: 'Test', stock: 10, price: 5 },
