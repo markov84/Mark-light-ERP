@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Check, Pencil, Plus, Printer, RotateCw, Trash2, Truck, X } from 'lucide-react'
+import { Check, FileText, Pencil, Plus, Printer, RotateCw, Trash2, Truck, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import ProductImage from './ProductImage'
 import ProductCodeScanner from './ProductCodeScanner'
@@ -13,7 +13,9 @@ type Product = { id: Id; name: string; sku: string; category?: string; barcode?:
 type Customer = { id: Id; name: string; company: string }
 type Supplier = { id: Id; name: string; company_name: string | null; email: string | null; phone: string | null; vat_number: string | null; address: string | null }
 type OrderItem = { product_id: Id; product_name: string; sku: string; quantity: number; unit_cost?: number; unit_price?: number; line_total: number }
-type Purchase = { id: Id; number: string; supplier_name: string; status: string; order_date: string; expected_date: string | null; total: number; items: OrderItem[]; location_name: string | null }
+type PurchaseDocument = { id: Id; file_name: string; content_type: string; url: string; created_at: string }
+type PurchaseDocumentUpload = { file_name: string; data_url: string; size: number }
+type Purchase = { id: Id; number: string; supplier_name: string; status: string; order_date: string; expected_date: string | null; total: number; items: OrderItem[]; documents?: PurchaseDocument[]; location_name: string | null }
 type SalesOrder = { id: Id; number: string; customer_name: string; is_retail: boolean; status: string; order_date: string; shipped_at: string | null; total: number; invoice_id: Id | null; location_name: string | null }
 type Movement = { id: Id; product_name: string; product_id: Id; image_url: string | null; sku: string; barcode: string | null; quantity_change: number; reason: string; reference: string | null; created_at: string; location_name: string | null }
 type StockTransfer = {
@@ -53,6 +55,41 @@ function supplierLabel(supplier: Supplier) {
     : supplier.name
 }
 type CustomerMode = 'anonymous' | 'named' | 'registered'
+
+function blobAsDataUrl(blob: Blob) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Снимката не може да бъде прочетена.'))
+    reader.onerror = () => reject(new Error('Снимката не може да бъде прочетена.'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+async function preparePurchasePhoto(file: File): Promise<PurchaseDocumentUpload> {
+  let bitmap: ImageBitmap
+  try {
+    bitmap = await createImageBitmap(file)
+  } catch {
+    throw new Error(`Снимката „${file.name}“ не може да бъде отворена.`)
+  }
+  const maxDimension = 2200
+  const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.round(bitmap.width * scale)
+  canvas.height = Math.round(bitmap.height * scale)
+  const context = canvas.getContext('2d')
+  if (!context) {
+    bitmap.close()
+    throw new Error('Снимката не може да бъде обработена.')
+  }
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+  bitmap.close()
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.84))
+  if (!blob) throw new Error(`Снимката „${file.name}“ не може да бъде обработена.`)
+  if (blob.size > 2 * 1024 * 1024) throw new Error(`Компресираната снимка „${file.name}“ е над 2 MB.`)
+  const baseName = file.name.replace(/\.[^.]+$/, '').slice(0, 220) || 'dostavka'
+  return { file_name: `${baseName}.jpg`, data_url: await blobAsDataUrl(blob), size: blob.size }
+}
 
 const money = (value: number) => new Intl.NumberFormat('bg-BG', { style: 'currency', currency: 'EUR', maximumFractionDigits: 2 }).format(Number(value) || 0)
 const dateLabel = (value: string | null) => value ? new Intl.DateTimeFormat('bg-BG', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(value)) : '—'
@@ -115,6 +152,8 @@ export default function Operations({
   const [modal, setModal] = useState(false)
   const [editingSupplier, setEditingSupplier] = useState<Supplier | null>(null)
   const [supplierToDelete, setSupplierToDelete] = useState<Supplier | null>(null)
+  const [purchaseFiles, setPurchaseFiles] = useState<File[]>([])
+  const [documentPurchase, setDocumentPurchase] = useState<Purchase | null>(null)
   const [inventoryModal, setInventoryModal] = useState<'location' | 'transfer' | 'stocktake' | null>(null)
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -134,6 +173,7 @@ export default function Operations({
   const [productScanBusy, setProductScanBusy] = useState(false)
   const [customerMode, setCustomerMode] = useState<CustomerMode>('anonymous')
   const [retailToComplete, setRetailToComplete] = useState<SalesOrder | null>(null)
+  const maxOrderRows = section === 'purchases' ? 100 : 25
 
   useEffect(() => {
     let active = true
@@ -184,11 +224,35 @@ export default function Operations({
   function openModal() {
     setError('')
     setEditingSupplier(null)
+    setPurchaseFiles([])
     if (section === 'sales' || section === 'purchases') setLines([])
     if (section === 'inventory') setStockProductId('')
     setScanFeedback(null)
     if (section === 'sales') setCustomerMode('anonymous')
     setModal(true)
+  }
+
+  function addPurchaseFiles(event: React.ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget
+    const selected = Array.from(input.files || [])
+    input.value = ''
+    if (!selected.length) return
+    if (selected.some((file) => !file.type.startsWith('image/'))) {
+      setError('Изберете само файлове със снимки.')
+      return
+    }
+    const merged = [...purchaseFiles]
+    for (const file of selected) {
+      if (!merged.some((existing) => existing.name === file.name && existing.size === file.size && existing.lastModified === file.lastModified)) {
+        merged.push(file)
+      }
+    }
+    if (merged.length > 20) {
+      setError('Към една доставка могат да се прикачат до 20 снимки.')
+      return
+    }
+    setPurchaseFiles(merged)
+    setError('')
   }
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
@@ -242,12 +306,24 @@ export default function Operations({
     setBusy(true)
     setError('')
     try {
+      if (section === 'purchases' && purchaseFiles.length) {
+        const documents: PurchaseDocumentUpload[] = []
+        let totalSize = 0
+        for (const file of purchaseFiles) {
+          const document = await preparePurchasePhoto(file)
+          totalSize += document.size
+          if (totalSize > 3 * 1024 * 1024) throw new Error('Общият размер на снимките трябва да е до 3 MB.')
+          documents.push(document)
+        }
+        body.documents = documents.map(({ file_name, data_url }) => ({ file_name, data_url }))
+      }
       await requestJson(url, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       setModal(false)
       setNotice(section === 'suppliers'
         ? editingSupplier ? 'Данните на доставчика са обновени.' : 'Доставчикът е добавен.'
         : 'Записът е запазен успешно.')
       setEditingSupplier(null)
+      setPurchaseFiles([])
       setReloadKey((value) => value + 1)
       onChanged()
     } catch (submitError) {
@@ -507,8 +583,8 @@ export default function Operations({
   function addScannedProduct(product: Product) {
     const productId = String(product.id)
     const existing = lines.find((line) => line.product_id === productId)
-    if (!existing && lines.length >= 25) {
-      setScanFeedback({ message: 'В една поръчка могат да има най-много 25 реда.', error: true })
+    if (!existing && lines.length >= maxOrderRows) {
+      setScanFeedback({ message: `В един документ могат да има най-много ${maxOrderRows} реда.`, error: true })
       return false
     }
     setLines(existing
@@ -530,8 +606,8 @@ export default function Operations({
         return
       }
       if (section === 'purchases' && canRegisterProducts) {
-        if (lines.length >= 25) {
-          setScanFeedback({ message: 'В една поръчка могат да има най-много 25 реда.', error: true })
+        if (lines.length >= maxOrderRows) {
+          setScanFeedback({ message: `В един документ могат да има най-много ${maxOrderRows} реда.`, error: true })
           return
         }
         setPendingProductCode(code)
@@ -602,7 +678,7 @@ export default function Operations({
     {notice && <div className="notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Затвори"><X size={14} /></button></div>}
     {error && !modal && !inventoryModal && !retailToComplete && !supplierToDelete && <div className="notice notice-error" role="alert">{error}<button onClick={() => setError('')} aria-label="Затвори"><X size={14} /></button></div>}
     {section === 'suppliers' && <SuppliersTable suppliers={visibleSuppliers} busy={busy} canManage={canManageSuppliers} onEdit={(supplier) => { setError(''); setEditingSupplier(supplier); setModal(true) }} onDelete={(supplier) => { setError(''); setSupplierToDelete(supplier) }} />}
-    {section === 'purchases' && <PurchasesTable purchases={visiblePurchases} busy={busy} onReceive={(order) => void completeOrder(order, 'purchase')} />}
+    {section === 'purchases' && <PurchasesTable purchases={visiblePurchases} busy={busy} onReceive={(order) => void completeOrder(order, 'purchase')} onDocuments={setDocumentPurchase} />}
     {section === 'sales' && <SalesTable sales={visibleSales} busy={busy} onShip={(order) => { setError(''); if (order.is_retail) setRetailToComplete(order); else void completeOrder(order, 'sale') }} />}
     {section === 'inventory' && <>
       <div className="operation-subheading"><h3>Наличности по обекти</h3></div>
@@ -724,9 +800,9 @@ export default function Operations({
         </form>
       </section>
     </div>}
-    {modal && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) { setModal(false); setEditingSupplier(null) } }}>
+    {modal && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) { setModal(false); setEditingSupplier(null); setPurchaseFiles([]) } }}>
       <section className="modal operation-modal" role="dialog" aria-modal="true" aria-labelledby="operation-modal-title">
-        <div className="modal-header"><div><span className="modal-kicker">MARK LIGHT ERP</span><h2 id="operation-modal-title">{addLabel}</h2></div><button className="icon-btn" onClick={() => { setModal(false); setEditingSupplier(null) }} aria-label="Затвори"><X size={18} /></button></div>
+        <div className="modal-header"><div><span className="modal-kicker">MARK LIGHT ERP</span><h2 id="operation-modal-title">{addLabel}</h2></div><button className="icon-btn" disabled={busy} onClick={() => { setModal(false); setEditingSupplier(null); setPurchaseFiles([]) }} aria-label="Затвори"><X size={18} /></button></div>
         <form onSubmit={(event) => void submit(event)}>
           <div className="modal-fields">
             {section === 'suppliers' && <>
@@ -747,9 +823,20 @@ export default function Operations({
             {section === 'purchases' && <>
               <Select label="Доставчик" name="supplier_id" required options={suppliers.map((supplier): [string, string] => [String(supplier.id), supplierLabel(supplier)])} />
               {!suppliers.length && <span className="form-hint">Добавете доставчик, преди да създадете доставка.</span>}
+              <div className="purchase-document-picker">
+                <div className="purchase-document-picker-heading"><strong>Снимки на документа</strong><span>Може да добавите до 20 страници.</span></div>
+                <label className="button button-outline file-picker"><Plus size={15} /> Добави снимки<input type="file" accept="image/*" multiple onChange={addPurchaseFiles} /></label>
+                {purchaseFiles.length > 0 && <ul className="purchase-file-list">
+                  {purchaseFiles.map((file, index) => <li key={`${file.name}-${file.size}-${file.lastModified}`}>
+                    <span>Страница {index + 1}: {file.name}</span>
+                    <button className="icon-btn" type="button" onClick={() => setPurchaseFiles((current) => current.filter((_, fileIndex) => fileIndex !== index))} aria-label={`Премахни ${file.name}`}><X size={14} /></button>
+                  </li>)}
+                </ul>}
+                <small className="image-help">Снимките се намаляват автоматично; общият им размер може да е до 3 MB.</small>
+              </div>
               <Input label="Очаквана дата на доставка" name="expected_date" type="date" />
               <div className="invoice-note">Автоматично се попълва продажната цена от каталога. Проверете и при нужда въведете цената от документа на доставчика.</div>
-              <OrderLines products={localProducts} lines={lines} setLines={setLines} priceLabel="Цена на придобиване (EUR)" onScan={(code) => void scanOrderProduct(code)} scanBusy={productScanBusy} scanFeedback={scanFeedback} />
+              <OrderLines products={localProducts} lines={lines} setLines={setLines} maxRows={maxOrderRows} priceLabel="Цена на придобиване (EUR)" onScan={(code) => void scanOrderProduct(code)} scanBusy={productScanBusy} scanFeedback={scanFeedback} />
               <Input label="Бележки" name="notes" />
             </>}
             {section === 'sales' && <>
@@ -761,7 +848,7 @@ export default function Operations({
               {customerMode === 'named' && <Input label="Име на клиента" name="customer_name" maxLength={300} placeholder="Име или описание на клиента" required />}
               {customerMode === 'registered' && <><Select label="Изберете клиент" name="customer_id" required options={customers.map((customer) => [String(customer.id), customer.company || customer.name])} />{!customers.length && <span className="form-hint">Няма регистрирани клиенти. Изберете друг начин или първо добавете клиент.</span>}</>}
               <div className="invoice-note">{customerMode === 'registered' ? 'При изпращане се създава оперативна фактура; плащането се записва отделно.' : 'При завършване продажбата ще намали наличностите и ще запише плащане в брой или с карта, без фактура.'} Системата не издава касов бон.</div>
-              <OrderLines products={localProducts} lines={lines} setLines={setLines} priceLabel="Продажна цена (EUR)" onScan={(code) => void scanOrderProduct(code)} scanBusy={productScanBusy} scanFeedback={scanFeedback} />
+              <OrderLines products={localProducts} lines={lines} setLines={setLines} maxRows={maxOrderRows} priceLabel="Продажна цена (EUR)" onScan={(code) => void scanOrderProduct(code)} scanBusy={productScanBusy} scanFeedback={scanFeedback} />
               <Input label="Бележки" name="notes" />
             </>}
             {section === 'finance' && <>
@@ -773,7 +860,7 @@ export default function Operations({
             </>}
             {error && <div className="notice notice-error" role="alert">{error}</div>}
           </div>
-          <div className="modal-actions"><button type="button" className="button button-outline" onClick={() => { setModal(false); setEditingSupplier(null) }}>Отказ</button><button type="submit" className="button button-primary" disabled={busy || missingRequiredChoice}>{busy ? 'Запазване…' : <>{editingSupplier ? <Check size={15} /> : <Plus size={15} />} {editingSupplier ? 'Запази промените' : 'Създай'}</>}</button></div>
+          <div className="modal-actions"><button type="button" className="button button-outline" disabled={busy} onClick={() => { setModal(false); setEditingSupplier(null); setPurchaseFiles([]) }}>Отказ</button><button type="submit" className="button button-primary" disabled={busy || missingRequiredChoice}>{busy ? 'Запазване…' : <>{editingSupplier ? <Check size={15} /> : <Plus size={15} />} {editingSupplier ? 'Запази промените' : 'Създай'}</>}</button></div>
         </form>
       </section>
     </div>}
@@ -785,6 +872,21 @@ export default function Operations({
           {error && <div className="notice notice-error" role="alert">{error}</div>}
         </div>
         <div className="modal-actions"><button type="button" className="button button-outline" disabled={busy} onClick={() => { setSupplierToDelete(null); setError('') }}>Отказ</button><button type="button" className="button button-outline" disabled={busy} onClick={() => void deleteSupplier(supplierToDelete)}>{busy ? 'Изтриване…' : <><Trash2 size={15} /> Изтрий доставчика</>}</button></div>
+      </section>
+    </div>}
+    {documentPurchase && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setDocumentPurchase(null) }}>
+      <section className="modal purchase-documents-modal" role="dialog" aria-modal="true" aria-labelledby="purchase-documents-title">
+        <div className="modal-header"><div><span className="modal-kicker">{documentPurchase.number}</span><h2 id="purchase-documents-title">Снимки на доставката</h2></div><button className="icon-btn" onClick={() => setDocumentPurchase(null)} aria-label="Затвори"><X size={18} /></button></div>
+        <div className="modal-fields">
+          <p>Изберете страница, за да я отворите в пълен размер.</p>
+          <div className="purchase-document-list">
+            {(documentPurchase.documents || []).map((document, index) => <a key={document.id} href={document.url} target="_blank" rel="noreferrer" aria-label={`Отвори страница ${index + 1}: ${document.file_name}`}>
+              <img src={document.url} alt={`Страница ${index + 1} от документа`} loading="lazy" />
+              <span>Страница {index + 1}: {document.file_name}</span>
+            </a>)}
+          </div>
+        </div>
+        <div className="modal-actions"><button className="button button-outline" onClick={() => setDocumentPurchase(null)}>Затвори</button></div>
       </section>
     </div>}
     {scannedProductModal && <div className="modal-backdrop">
@@ -821,7 +923,7 @@ function SuppliersTable({ suppliers, busy, canManage, onEdit, onDelete }: { supp
   </> : undefined} />
 }
 
-function PurchasesTable({ purchases, busy, onReceive }: { purchases: Purchase[]; busy: boolean; onReceive: (order: Purchase) => void }) {
+function PurchasesTable({ purchases, busy, onReceive, onDocuments }: { purchases: Purchase[]; busy: boolean; onReceive: (order: Purchase) => void; onDocuments: (order: Purchase) => void }) {
   return <DataTable title="Доставки и приемане" rows={purchases} rowKey={(row) => row.id} empty="Няма документи за доставка." columns={[
     { label: 'Номер', value: (row) => row.number }, { label: 'Доставчик', value: (row) => row.supplier_name },
     { label: 'Обект', value: (row) => row.location_name || 'Неизвестен' },
@@ -829,7 +931,10 @@ function PurchasesTable({ purchases, busy, onReceive }: { purchases: Purchase[];
     { label: 'Очаквана', value: (row) => dateLabel(row.expected_date), sortValue: (row) => row.expected_date },
     { label: 'Стойност (EUR)', value: (row) => Number(row.total), render: (row) => money(row.total) },
     { label: 'Статус', value: (row) => labels[row.status] || row.status, render: (row) => <span className={`status-badge ${row.status === 'received' ? 'paid' : row.status === 'cancelled' ? 'overdue' : 'pending'}`}>{labels[row.status] || row.status}</span> },
-  ]} actions={(row) => row.status === 'ordered' && <button className="button button-outline small-button" onClick={() => onReceive(row)} disabled={busy}><Check size={13} /> Приеми доставка</button>} />
+  ]} actions={(row) => <>
+    {Boolean(row.documents?.length) && <button className="button button-outline small-button" onClick={() => onDocuments(row)}><FileText size={13} /> Страници ({row.documents?.length})</button>}
+    {row.status === 'ordered' && <button className="button button-outline small-button" onClick={() => onReceive(row)} disabled={busy}><Check size={13} /> Приеми доставка</button>}
+  </>} />
 }
 
 function SalesTable({ sales, busy, onShip }: { sales: SalesOrder[]; busy: boolean; onShip: (order: SalesOrder) => void }) {
@@ -965,20 +1070,21 @@ function OrderLineProductPicker({ products, selectedId, onChange }: {
   </div>
 }
 
-function OrderLines({ products, lines, setLines, priceLabel, onScan, scanBusy, scanFeedback }: {
+function OrderLines({ products, lines, setLines, maxRows, priceLabel, onScan, scanBusy, scanFeedback }: {
   products: Product[]
   lines: LineDraft[]
   setLines: (lines: LineDraft[]) => void
+  maxRows: number
   priceLabel: string
   onScan: (code: string) => void
   scanBusy: boolean
   scanFeedback: { message: string; error: boolean } | null
 }) {
   return <div className="order-lines">
-    <div className="order-lines-heading"><strong>Продукти</strong><button type="button" className="text-button" onClick={() => setLines([...lines, { product_id: String(products[0]?.id ?? ''), quantity: 1, unit_price: Number(products[0]?.price ?? 0) }])} disabled={lines.length >= 25 || !products.length}><Plus size={13} /> Добави ред</button></div>
+    <div className="order-lines-heading"><strong>Продукти ({lines.length}/{maxRows})</strong><button type="button" className="text-button" onClick={() => setLines([...lines, { product_id: String(products[0]?.id ?? ''), quantity: 1, unit_price: Number(products[0]?.price ?? 0) }])} disabled={lines.length >= maxRows || !products.length}><Plus size={13} /> Добави ред</button></div>
     <ProductCodeScanner label="Сканирай баркод или QR (или използвай скенер)" disabled={scanBusy} autoFocus onDetected={onScan} />
     {scanFeedback && <div className={`notice ${scanFeedback.error ? 'notice-error' : ''}`} role={scanFeedback.error ? 'alert' : 'status'}>{scanFeedback.message}</div>}
-    {lines.map((line, index) => <div className="order-line" key={index}>
+    {lines.map((line, index) => <div className="order-line" key={`${line.product_id}-${index}`}>
       <div className="order-line-product"><ProductImage className="product-thumb order-product-image" imageUrl={products.find((product) => String(product.id) === line.product_id)?.image_url} alt="Избран продукт" /><OrderLineProductPicker products={products} selectedId={line.product_id} onChange={(productId) => {
         const selected = products.find((product) => String(product.id) === productId)
         setLines(lines.map((item, row) => row === index ? { ...item, product_id: productId, unit_price: Number(selected?.price ?? 0) } : item))

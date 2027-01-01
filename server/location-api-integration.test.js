@@ -1,7 +1,7 @@
 import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, unlink } from 'node:fs/promises'
 import express from 'express'
 import pg from 'pg'
 import { PGlite } from '@electric-sql/pglite'
@@ -9,6 +9,8 @@ import { PGlite } from '@electric-sql/pglite'
 process.env.DATABASE_URL = 'postgresql://test:test@localhost:5432/test'
 process.env.PORT = '0'
 process.env.HOST = '127.0.0.1'
+process.env.PRODUCT_IMAGE_STORAGE = 'local'
+process.env.ERP_SERVERLESS = '0'
 
 const db = new PGlite()
 await db.exec(await readFile(new URL('../database/schema.sql', import.meta.url), 'utf8'))
@@ -16,6 +18,7 @@ await db.exec("SET mark_light.allow_location_migration = 'approved'")
 await db.exec(await readFile(new URL('../database/locations.sql', import.meta.url), 'utf8'))
 await db.exec(await readFile(new URL('../database/transfer-receiving.sql', import.meta.url), 'utf8'))
 await db.exec(await readFile(new URL('../database/stocktaking.sql', import.meta.url), 'utf8'))
+await db.exec(await readFile(new URL('../database/purchase-documents.sql', import.meta.url), 'utf8'))
 await db.exec(`
   INSERT INTO locations (code, name) VALUES ('shop', 'Test shop');
   INSERT INTO erp_users (name, email, password_hash, role, location_id)
@@ -49,6 +52,10 @@ express.application.listen = listen
 await new Promise((resolve) => server.listening ? resolve() : server.once('listening', resolve))
 after(async () => {
   await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
+  const documents = await db.query('SELECT storage_key FROM purchase_order_documents')
+  for (const document of documents.rows) {
+    await unlink(new URL(`./uploads/purchase-documents/${document.storage_key}`, import.meta.url))
+  }
   await db.close()
 })
 
@@ -132,10 +139,38 @@ test('location API keeps sales, purchases and transfers in the correct stock', a
   assert.equal((await request(`/api/sales-orders/${sale.body.id}/ship`, { ...worker, method: 'POST', body: { payment_method: 'cash' } })).status, 200)
 
   const warehouse = { token: 'warehouse-test', location: 2 }
+  const pageImage = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/JSkAAAAASUVORK5CYII='
+  const invalidAttachment = await request('/api/purchases', {
+    ...warehouse, method: 'POST', body: {
+      supplier_id: Number(supplier.body.id),
+      items: [{ product_id: productId, quantity: 1, unit_cost: 3 }],
+      documents: [{ file_name: 'not-an-image.txt', data_url: 'data:text/plain;base64,dGVzdA==' }],
+    },
+  })
+  assert.equal(invalidAttachment.status, 400)
   const purchase = await request('/api/purchases', {
-    ...warehouse, method: 'POST', body: { supplier_id: Number(supplier.body.id), items: [{ product_id: productId, quantity: 2, unit_cost: 3 }] },
+    ...warehouse, method: 'POST', body: {
+      supplier_id: Number(supplier.body.id),
+      items: [
+        { product_id: productId, quantity: 1, unit_cost: 3 },
+        { product_id: productId, quantity: 1, unit_cost: 3 },
+      ],
+      documents: [
+        { file_name: 'delivery-page-1.png', data_url: pageImage },
+        { file_name: 'delivery-page-2.png', data_url: pageImage },
+      ],
+    },
   })
   assert.equal(purchase.status, 201)
+  assert.equal(purchase.body.documents.length, 2)
+  const savedPurchase = (await request('/api/purchases', warehouse)).body.find((order) => Number(order.id) === Number(purchase.body.id))
+  assert.equal(savedPurchase.documents.length, 2)
+  const documentResponse = await fetch(`http://127.0.0.1:${server.address().port}${savedPurchase.documents[0].url}`, {
+    headers: { Cookie: `mark_light_session=${warehouse.token}`, 'X-ERP-Location': String(warehouse.location) },
+  })
+  assert.equal(documentResponse.status, 200)
+  assert.equal(documentResponse.headers.get('content-type'), 'image/png')
+  assert.deepEqual(Buffer.from(await documentResponse.arrayBuffer()), Buffer.from(pageImage.split(',')[1], 'base64'))
   assert.equal((await request(`/api/purchases/${purchase.body.id}/receive`, { ...warehouse, method: 'POST', body: {} })).status, 200)
   assert.equal((await request(`/api/purchases/${purchase.body.id}/receive`, { ...warehouse, method: 'POST', body: {} })).status, 409)
   let stock = await db.query('SELECT location_id::int, quantity FROM location_stock ORDER BY location_id')

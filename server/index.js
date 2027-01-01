@@ -23,6 +23,7 @@ const port = Number(process.env.PORT || 3001)
 const host = process.env.HOST?.trim() || '127.0.0.1'
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url))
 const productUploadDirectory = path.join(currentDirectory, 'uploads', 'products')
+const purchaseDocumentUploadDirectory = path.join(currentDirectory, 'uploads', 'purchase-documents')
 const isServerless = process.env.ERP_SERVERLESS === '1'
 const imageMaxMb = isServerless ? 3 : 5
 const imageStorage = process.env.PRODUCT_IMAGE_STORAGE || 'local'
@@ -187,6 +188,68 @@ async function removeStoredProductImage(imageUrl) {
     }
   } catch (error) {
     if (error.code !== 'ENOENT') console.error('Product image cleanup failed:', error.message)
+  }
+}
+
+function parsePurchaseDocuments(documents) {
+  if (documents == null) return []
+  if (!Array.isArray(documents) || documents.length > 20) {
+    throw new HttpError(400, 'Към една доставка могат да се прикачат до 20 снимки.')
+  }
+  let totalSize = 0
+  return documents.map((document) => {
+    if (!document || typeof document !== 'object' || typeof document.file_name !== 'string') {
+      throw new HttpError(400, 'Проверете избраните снимки на документа.')
+    }
+    const fileName = document.file_name.split(/[\\/]/).pop()?.trim()
+    if (!fileName || fileName.length > 255) throw new HttpError(400, 'Името на файла е невалидно.')
+    const match = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(document.data_url || '')
+    if (!match) throw new HttpError(400, 'Поддържат се само PNG, JPEG и WebP снимки.')
+    const buffer = Buffer.from(match[2], 'base64')
+    const extension = uploadedImageExtension(buffer)
+    if (!buffer.length || buffer.length > 2 * 1024 * 1024 || buffer.toString('base64') !== match[2] ||
+        !extension || (match[1] === 'jpeg' ? 'jpg' : match[1]) !== extension) {
+      throw new HttpError(400, 'Всяка снимка трябва да е валидна и да е до 2 MB.')
+    }
+    totalSize += buffer.length
+    if (totalSize > 3 * 1024 * 1024) throw new HttpError(400, 'Общият размер на снимките трябва да е до 3 MB.')
+    return {
+      buffer,
+      fileName,
+      extension,
+      contentType: extension === 'jpg' ? 'image/jpeg' : `image/${extension}`,
+    }
+  })
+}
+
+async function storePurchaseDocument(document) {
+  const fileName = `${randomUUID()}.${document.extension}`
+  if (imageStorage === 'supabase') {
+    const { error } = await storageBucket().upload(`purchase-documents/${fileName}`, document.buffer, {
+      contentType: document.contentType,
+    })
+    if (error) throw new Error(`Purchase document upload failed: ${error.message}`)
+    return fileName
+  }
+  if (imageStorage !== 'local' || isServerless) {
+    throw new HttpError(503, 'Хранилището за документи към доставки не е конфигурирано.')
+  }
+  await mkdir(purchaseDocumentUploadDirectory, { recursive: true })
+  await writeFile(path.join(purchaseDocumentUploadDirectory, fileName), document.buffer, { flag: 'wx' })
+  return fileName
+}
+
+async function removeStoredPurchaseDocument(fileName) {
+  if (!/^[0-9a-f-]{36}\.(?:png|jpg|webp)$/.test(fileName || '')) return
+  try {
+    if (imageStorage === 'supabase') {
+      const { error } = await storageBucket().remove([`purchase-documents/${fileName}`])
+      if (error) throw error
+    } else {
+      await unlink(path.join(purchaseDocumentUploadDirectory, fileName))
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.error('Purchase document cleanup failed:', error.message)
   }
 }
 
@@ -1139,7 +1202,16 @@ app.get('/api/purchases', async (request, response) => {
                 ) ORDER BY poi.id)
                 FROM purchase_order_items poi JOIN products p ON p.id = poi.product_id
                 WHERE poi.purchase_order_id = po.id
-              ), '[]'::json) AS items
+              ), '[]'::json) AS items,
+              COALESCE((
+                SELECT json_agg(json_build_object(
+                  'id', pod.id, 'file_name', pod.file_name, 'content_type', pod.content_type,
+                  'url', '/api/purchases/' || po.id || '/documents/' || pod.id,
+                  'created_at', pod.created_at::text
+                ) ORDER BY pod.created_at, pod.id)
+                FROM purchase_order_documents pod
+                WHERE pod.purchase_order_id = po.id
+              ), '[]'::json) AS documents
        FROM purchase_orders po JOIN suppliers s ON s.id = po.supplier_id
        LEFT JOIN locations l ON l.id = po.location_id
        WHERE ($1::bigint IS NULL OR po.location_id = $1)
@@ -1153,12 +1225,20 @@ app.get('/api/purchases', async (request, response) => {
 })
 
 app.post('/api/purchases', async (request, response) => {
-  const { supplier_id, expected_date, notes, items } = request.body ?? {}
+  const { supplier_id, expected_date, notes, items, documents } = request.body ?? {}
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   if (!validId(supplier_id) || !validDate(expected_date) || !validOrderItems(items, 'unit_cost')) {
     return response.status(400).json({ error: 'Изберете доставчик и добавете поне един продукт с валидно количество и цена.' })
   }
+  const uploadedDocuments = []
   try {
+    for (const document of parsePurchaseDocuments(documents)) {
+      uploadedDocuments.push({
+        fileName: document.fileName,
+        contentType: document.contentType,
+        storageKey: await storePurchaseDocument(document),
+      })
+    }
     const order = await transaction(async (client) => {
       const created = await client.query(
         `INSERT INTO purchase_orders (order_number, supplier_id, expected_date, notes, location_id)
@@ -1175,11 +1255,66 @@ app.post('/api/purchases', async (request, response) => {
         )
       }
       const total = await client.query('UPDATE purchase_orders SET total = (SELECT COALESCE(SUM(line_total), 0) FROM purchase_order_items WHERE purchase_order_id = $1) WHERE id = $1 RETURNING total', [row.id])
-      return { ...row, total: total.rows[0].total }
+      const savedDocuments = []
+      for (const document of uploadedDocuments) {
+        const saved = await client.query(
+          `INSERT INTO purchase_order_documents (purchase_order_id, file_name, content_type, storage_key)
+           VALUES ($1, $2, $3, $4) RETURNING id, file_name, content_type, created_at::text`,
+          [row.id, document.fileName, document.contentType, document.storageKey],
+        )
+        savedDocuments.push({
+          ...saved.rows[0],
+          url: `/api/purchases/${row.id}/documents/${saved.rows[0].id}`,
+        })
+      }
+      return { ...row, total: total.rows[0].total, documents: savedDocuments }
     })
     return response.status(201).json(order)
   } catch (error) {
+    await Promise.all(uploadedDocuments.map((document) => removeStoredPurchaseDocument(document.storageKey)))
     return databaseError(response, error, 'Поръчката към доставчик не беше записана.')
+  }
+})
+
+app.get('/api/purchases/:id/documents/:documentId', async (request, response) => {
+  const purchaseId = Number(request.params.id)
+  const documentId = Number(request.params.documentId)
+  if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
+  if (!validId(purchaseId) || !validId(documentId)) return response.status(400).json({ error: 'Невалиден документ за доставка.' })
+  try {
+    const result = await pool.query(
+      `SELECT pod.file_name, pod.content_type, pod.storage_key
+       FROM purchase_order_documents pod
+       JOIN purchase_orders po ON po.id = pod.purchase_order_id
+       WHERE po.id = $1 AND pod.id = $2 AND ($3::bigint IS NULL OR po.location_id = $3)`,
+      [purchaseId, documentId, request.locationScope],
+    )
+    if (!result.rowCount) return response.status(404).json({ error: 'Снимката към доставката не е намерена.' })
+    const document = result.rows[0]
+    if (!/^[0-9a-f-]{36}\.(?:png|jpg|webp)$/.test(document.storage_key)) {
+      return response.status(404).json({ error: 'Файлът към доставката не е намерен.' })
+    }
+    let file
+    if (imageStorage === 'supabase') {
+      const { data, error } = await storageBucket().download(`purchase-documents/${document.storage_key}`)
+      if (error) {
+        if (error.statusCode === '404' || error.status === 404) return response.status(404).json({ error: 'Файлът липсва в хранилището.' })
+        throw error
+      }
+      file = Buffer.from(await data.arrayBuffer())
+    } else if (imageStorage === 'local' && !isServerless) {
+      file = await readFile(path.join(purchaseDocumentUploadDirectory, document.storage_key))
+    } else {
+      throw new HttpError(503, 'Хранилището за документи към доставки не е конфигурирано.')
+    }
+    response.set('Content-Type', document.content_type)
+    response.set('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(document.file_name)}`)
+    response.set('Cache-Control', 'private, max-age=3600')
+    response.set('X-Content-Type-Options', 'nosniff')
+    return response.send(file)
+  } catch (error) {
+    if (error.code === 'ENOENT') return response.status(404).json({ error: 'Файлът към доставката липсва на сървъра.' })
+    return databaseError(response, error, 'Снимката към доставката не може да бъде заредена.')
   }
 })
 
