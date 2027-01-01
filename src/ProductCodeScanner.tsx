@@ -10,6 +10,12 @@ function cameraErrorMessage(error: unknown) {
   return 'Камерата не стартира. Проверете разрешението за камера и опитайте отново.'
 }
 
+function cameraDecodeErrorMessage(error: unknown) {
+  if (error instanceof Error && error.name === 'NotReadableError') return 'Камерата се използва от друго приложение. Затворете го и опитайте отново.'
+  if (error instanceof Error) return `Скенерът спря при обработката на кадъра (${error.name}). Затворете и отворете камерата отново.`
+  return 'Скенерът спря при обработката на кадъра. Затворете и отворете камерата отново.'
+}
+
 export default function ProductCodeScanner({ label, onDetected, disabled = false, autoFocus = false }: {
   label: string
   onDetected: (code: string) => void
@@ -31,15 +37,24 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
     if (!cameraOpen) return
     let active = true
     let cameraControls: IScannerControls | null = null
-    void import('@zxing/browser').then(({ BrowserMultiFormatReader }) => {
+    void Promise.all([import('@zxing/browser'), import('@zxing/library')]).then(([{ BrowserMultiFormatReader }, { DecodeHintType }]) => {
       if (!active) return
       const video = videoRef.current
       if (!video) {
         setCameraError('Видео прозорецът не е наличен.')
         return
       }
-      const reader = new BrowserMultiFormatReader()
-      return reader.decodeFromVideoDevice(undefined, video, (result, error, controls) => {
+      const reader = new BrowserMultiFormatReader(new Map([[DecodeHintType.TRY_HARDER, true]]), {
+        delayBetweenScanAttempts: 250,
+      })
+      return reader.decodeFromConstraints({
+        audio: false,
+        video: {
+          facingMode: { ideal: 'environment' },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
+      }, video, (result, error, controls) => {
         if (result && active) {
           active = false
           controls.stop()
@@ -47,7 +62,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
           const detectedCode = result.getText().trim()
           if (detectedCode) onDetectedRef.current(detectedCode)
         } else if (error && !expectedDecodeErrors.has(error.name)) {
-          setCameraError('Скенерът не можа да прочете кода. Опитайте отново.')
+          setCameraError(cameraDecodeErrorMessage(error))
         }
       })
     }).then((controls) => {
