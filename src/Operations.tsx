@@ -46,6 +46,12 @@ type ReportData = {
   top_products: { id: Id; name: string; sku: string; image_url: string | null; units_sold: number; sales_total: number }[]
 }
 type LineDraft = { product_id: string; quantity: number; unit_price: number }
+
+function supplierLabel(supplier: Supplier) {
+  return supplier.company_name
+    ? `${supplier.company_name} · МОЛ: ${supplier.name}`
+    : supplier.name
+}
 type CustomerMode = 'anonymous' | 'named' | 'registered'
 
 const money = (value: number) => new Intl.NumberFormat('bg-BG', { style: 'currency', currency: 'EUR', maximumFractionDigits: 2 }).format(Number(value) || 0)
@@ -258,7 +264,7 @@ export default function Operations({
       await requestJson(`/api/suppliers/${supplier.id}`, { method: 'DELETE' })
       setSuppliers((current) => current.filter((item) => String(item.id) !== String(supplier.id)))
       setSupplierToDelete(null)
-      setNotice(`Доставчикът „${supplier.name}“ е изтрит.`)
+      setNotice(`Доставчикът „${supplier.company_name || supplier.name}“ е изтрит.`)
       setReloadKey((value) => value + 1)
       onChanged()
     } catch (deleteError) {
@@ -386,7 +392,7 @@ export default function Operations({
   const addLabel = section === 'sales' ? 'Нова поръчка' : section === 'purchases' ? 'Нова доставка' : section === 'suppliers' ? editingSupplier ? 'Редактиране на доставчик' : 'Нов доставчик' : section === 'inventory' ? 'Корекция на склад' : 'Нов разход'
   const supplierOptions: [string, string][] = [
     ['', 'Без доставчик'],
-    ...suppliers.map((supplier): [string, string] => [String(supplier.id), supplier.company_name || supplier.name]),
+    ...suppliers.map((supplier): [string, string] => [String(supplier.id), supplierLabel(supplier)]),
   ]
   const matches = (...values: (string | null | undefined)[]) => {
     const term = search.trim().toLocaleLowerCase('bg-BG')
@@ -724,8 +730,8 @@ export default function Operations({
         <form onSubmit={(event) => void submit(event)}>
           <div className="modal-fields">
             {section === 'suppliers' && <>
-              <Input label="Име на доставчик" name="name" required defaultValue={editingSupplier?.name ?? ''} />
-              <Input label="Фирма" name="company_name" defaultValue={editingSupplier?.company_name ?? ''} />
+              <Input label="Име на фирмата" name="company_name" defaultValue={editingSupplier?.company_name ?? ''} />
+              <Input label="МОЛ" name="name" required defaultValue={editingSupplier?.name ?? ''} />
               <div className="field-row"><Input label="Имейл" name="email" type="email" defaultValue={editingSupplier?.email ?? ''} /><Input label="Телефон" name="phone" defaultValue={editingSupplier?.phone ?? ''} /></div>
               <div className="field-row"><Input label="ЕИК / ДДС номер" name="vat_number" defaultValue={editingSupplier?.vat_number ?? ''} /><Input label="Адрес" name="address" defaultValue={editingSupplier?.address ?? ''} /></div>
             </>}
@@ -739,7 +745,7 @@ export default function Operations({
               <Input label="Референция" name="reference" placeholder="Документ или бележка" />
             </>}
             {section === 'purchases' && <>
-              <Select label="Доставчик" name="supplier_id" required options={suppliers.map((supplier): [string, string] => [String(supplier.id), supplier.company_name || supplier.name])} />
+              <Select label="Доставчик" name="supplier_id" required options={suppliers.map((supplier): [string, string] => [String(supplier.id), supplierLabel(supplier)])} />
               {!suppliers.length && <span className="form-hint">Добавете доставчик, преди да създадете доставка.</span>}
               <Input label="Очаквана дата на доставка" name="expected_date" type="date" />
               <div className="invoice-note">Автоматично се попълва продажната цена от каталога. Проверете и при нужда въведете цената от документа на доставчика.</div>
@@ -802,7 +808,11 @@ export default function Operations({
 
 function SuppliersTable({ suppliers, busy, canManage, onEdit, onDelete }: { suppliers: Supplier[]; busy: boolean; canManage: boolean; onEdit: (supplier: Supplier) => void; onDelete: (supplier: Supplier) => void }) {
   return <DataTable title="Доставчици" rows={suppliers} rowKey={(row) => row.id} empty="Няма доставчици за показване." columns={[
-    { label: 'Доставчик', value: (row) => row.name }, { label: 'Фирма', value: (row) => row.company_name },
+    {
+      label: 'Фирма / МОЛ',
+      value: (row) => `${row.company_name || 'Фирмата не е въведена'} · МОЛ: ${row.name}`,
+      render: (row) => <div className="product-cell-details"><strong>{row.company_name || 'Фирмата не е въведена'}</strong><small>МОЛ: {row.name}</small></div>,
+    },
     { label: 'Имейл', value: (row) => row.email }, { label: 'Телефон', value: (row) => row.phone },
     { label: 'ДДС номер', value: (row) => row.vat_number }, { label: 'Адрес', value: (row) => row.address },
   ]} actions={canManage ? (row) => <>
