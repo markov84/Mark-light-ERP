@@ -13,11 +13,13 @@ type NativeBarcodeDetectorConstructor = {
 }
 
 type CameraTrackCapabilities = MediaTrackCapabilities & {
+  focusMode?: string[]
   zoom?: { min: number; max: number }
 }
 
-type ZoomTrackConstraint = MediaTrackConstraintSet & {
-  zoom: number
+type CameraTrackConstraint = MediaTrackConstraintSet & {
+  focusMode?: string
+  zoom?: number
 }
 
 const nativeBarcodeFormats = [
@@ -82,17 +84,20 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
       if (video.srcObject === stream) video.srcObject = null
     }
 
-    async function applyCameraZoom(stream: MediaStream | null) {
+    async function configureCameraTrack(stream: MediaStream | null) {
       const track = stream?.getVideoTracks()[0]
       if (!track || typeof track.getCapabilities !== 'function') return
 
       try {
-        const zoom = (track.getCapabilities() as CameraTrackCapabilities).zoom
-        if (!zoom || zoom.max <= Math.max(zoom.min, 1)) return
-        const targetZoom = Math.min(zoom.max, Math.max(zoom.min, 2))
-        await track.applyConstraints({ advanced: [{ zoom: targetZoom } as ZoomTrackConstraint] })
+        const capabilities = track.getCapabilities() as CameraTrackCapabilities
+        const trackConstraints: CameraTrackConstraint = {}
+        if (capabilities.focusMode?.includes('continuous')) trackConstraints.focusMode = 'continuous'
+        if (capabilities.zoom && capabilities.zoom.max > Math.max(capabilities.zoom.min, 1)) {
+          trackConstraints.zoom = Math.min(capabilities.zoom.max, Math.max(capabilities.zoom.min, 2))
+        }
+        if (Object.keys(trackConstraints).length) await track.applyConstraints({ advanced: [trackConstraints] })
       } catch (error) {
-        console.warn('Could not apply optional camera zoom for barcode scanning.', error)
+        console.warn('Could not apply optional camera focus or zoom for barcode scanning.', error)
       }
     }
 
@@ -111,7 +116,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         return
       }
       if (!stream) {
-        await applyCameraZoom(scanStream)
+        await configureCameraTrack(scanStream)
         video.srcObject = scanStream
         await video.play()
       }
@@ -208,7 +213,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         videoStream.getTracks().forEach((track) => track.stop())
         return
       }
-      await applyCameraZoom(videoStream)
+      await configureCameraTrack(videoStream)
       video.srcObject = videoStream
       await video.play()
       if (!active) {
