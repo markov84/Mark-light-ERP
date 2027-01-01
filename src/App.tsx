@@ -54,7 +54,7 @@ const navGroups: { title: string; items: NavItem[] }[] = [
   { title: 'ОПЕРАЦИИ', items: [
     { id: 'products' as Section, label: 'Продукти', icon: Package },
     { id: 'inventory' as Section, label: 'Склад', icon: Boxes },
-    { id: 'purchases' as Section, label: 'Покупки', icon: ShoppingCart },
+    { id: 'purchases' as Section, label: 'Доставки и приемане', icon: ShoppingCart },
     { id: 'suppliers' as Section, label: 'Доставчици', icon: BriefcaseBusiness },
   ] },
   { title: 'УПРАВЛЕНИЕ', items: [
@@ -66,7 +66,7 @@ const navGroups: { title: string; items: NavItem[] }[] = [
 const titles: Record<Section, string> = {
   overview: 'Добро утро, MARK LIGHT', sales: 'Продажби', invoices: 'Фактури',
   customers: 'Клиенти', products: 'Продукти', inventory: 'Складови наличности',
-  purchases: 'Покупки', suppliers: 'Доставчици', finance: 'Финанси', reports: 'Отчети', users: 'Потребители и роли',
+  purchases: 'Доставки и приемане', suppliers: 'Доставчици', finance: 'Финанси', reports: 'Отчети', users: 'Потребители и роли',
 }
 const roleLabels: Record<AuthUser['role'], string> = { admin: 'Администратор', manager: 'Мениджър', sales: 'Продажби', warehouse: 'Склад', finance: 'Финанси' }
 const roleSections: Record<AuthUser['role'], Section[]> = {
@@ -218,7 +218,7 @@ function App() {
 
   function canCreate(target: Section) {
     if (!currentUser || currentUser.role === 'admin' || currentUser.role === 'manager') return true
-    if (target === 'products') return false
+    if (target === 'products') return currentUser.role === 'warehouse'
     if (currentUser.role === 'warehouse') return true
     if (currentUser.role === 'sales') return true
     return target === 'invoices' || target === 'finance'
@@ -440,8 +440,8 @@ function App() {
           </div>
           {section !== 'overview' && <label className="mobile-search"><Search size={18} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Търсене..." aria-label="Търси в текущия раздел" /></label>}
 
-          {section === 'overview' && <Dashboard products={products} invoices={invoices} onNavigate={navigateTo} />}
-          {section === 'products' && <ProductsView products={filteredProducts} onAdd={() => { setEditingProduct(null); setModalError(''); setModal(true) }} onEdit={(product) => { setEditingProduct(product); setModalError(''); setModal(true) }} onPrint={setLabelProduct} canEdit={canCreate('products')} />}
+          {section === 'overview' && <Dashboard products={products} invoices={invoices} locationId={locationId} locationName={locations.find((location) => String(location.id) === locationId)?.name || ''} canManageStock={canAccess('purchases')} onNavigate={navigateTo} />}
+          {section === 'products' && <ProductsView products={filteredProducts} onAdd={() => { setEditingProduct(null); setModalError(''); setModal(true) }} onEdit={(product) => { setEditingProduct(product); setModalError(''); setModal(true) }} onPrint={setLabelProduct} canAdd={canCreate('products')} canEdit={Boolean(currentUser && ['admin', 'manager'].includes(currentUser.role))} />}
           {section === 'customers' && <CustomersView customers={filteredCustomers} canEdit={canCreate('customers')} onEdit={(customer) => { setEditingCustomer(customer); setModalError(''); setModal(true) }} />}
           {section === 'invoices' && <InvoicesView invoices={filteredInvoices} onDetails={setDetailInvoice} onPay={apiState === 'connected' ? setPaymentInvoice : undefined} />}
           {['sales', 'inventory', 'purchases', 'suppliers', 'finance', 'reports'].includes(section) && <Operations key={locationId} section={section} apiState={apiState} products={products} customers={customers} search={search} onChanged={refreshData} locations={locations} locationId={locationId} canManageLocations={Boolean(currentUser && ['admin', 'manager'].includes(currentUser.role))} canRegisterProducts={Boolean(currentUser && ['admin', 'manager', 'warehouse'].includes(currentUser.role))} />}
@@ -450,7 +450,7 @@ function App() {
         <footer className="footer"><span>© {currentYear} MARK LIGHT LTD</span><span>ERP система <i /> Всички системи работят</span></footer>
       </main>
       {modal && section === 'invoices' && <InvoiceForm products={products} customers={customers} apiState={apiState} onClose={() => setModal(false)} onSaved={(invoice) => { setInvoices((current) => [invoice, ...current]); setModal(false); setNotice(apiState === 'demo' ? 'Фактурата е създадена в демо режима.' : 'Фактурата е създадена успешно.'); if (apiState === 'connected') refreshData() }} />}
-      {modal && section !== 'invoices' && <CreateModal section={section} product={editingProduct} customer={editingCustomer} imageMaxMb={imageMaxMb} error={modalError} busy={busy} onClose={() => { setModal(false); setEditingProduct(null); setEditingCustomer(null); setModalError('') }} onSubmit={submitForm} />}
+      {modal && section !== 'invoices' && <CreateModal section={section} product={editingProduct} customer={editingCustomer} imageMaxMb={imageMaxMb} error={modalError} busy={busy} locations={locations} stockLocationId={locationId} canSelectStockLocation={Boolean(currentUser && ['admin', 'manager'].includes(currentUser.role))} canEnterInitialStock={!currentUser || ['admin', 'manager'].includes(currentUser.role)} onStockLocationChange={(nextLocationId) => { setWorkingLocation(nextLocationId); setLocationId(nextLocationId); refreshData() }} onClose={() => { setModal(false); setEditingProduct(null); setEditingCustomer(null); setModalError('') }} onSubmit={submitForm} />}
       {labelProduct && <LabelModal product={labelProduct} onClose={() => setLabelProduct(null)} />}
       {detailInvoice && (apiState === 'connected' || apiState === 'demo') && <InvoiceDetails invoice={detailInvoice} apiState={apiState} onClose={() => setDetailInvoice(null)} />}
       {paymentInvoice && <PaymentModal invoice={paymentInvoice} busy={busy} onClose={() => setPaymentInvoice(null)} onSubmit={async (amount, method) => {
@@ -472,8 +472,16 @@ function App() {
   )
 }
 
-function Dashboard({ products, invoices, onNavigate }: { products: Product[]; invoices: Invoice[]; onNavigate: (section: Section) => void }) {
-  const lowStock = products.filter(isLowStock).length
+function Dashboard({ products, invoices, locationId, locationName, canManageStock, onNavigate }: { products: Product[]; invoices: Invoice[]; locationId: string; locationName: string; canManageStock: boolean; onNavigate: (section: Section) => void }) {
+  const lowStockProducts = products.flatMap((product) => {
+    const stock = locationId
+      ? product.locations?.find((location) => String(location.id) === locationId)?.stock
+      : product.stock
+    return stock !== undefined && Number(stock) <= product.low_stock_threshold
+      ? [{ ...product, currentStock: Number(stock), minimumOrderQuantity: Math.max(0, product.low_stock_threshold + 1 - Number(stock)) }]
+      : []
+  })
+  const lowStock = lowStockProducts.length
   const revenue = invoices.reduce((sum, invoice) => sum + Number(invoice.paid_total ?? (invoice.status === 'paid' ? invoice.total : 0)), 0)
   const totalOutstanding = invoices.reduce((sum, invoice) => sum + Number(invoice.balance_due ?? (invoice.status === 'paid' ? 0 : invoice.total)), 0)
   const averageOrder = invoices.length ? invoices.reduce((sum, i) => sum + Number(i.total), 0) / invoices.length : 0
@@ -487,6 +495,10 @@ function Dashboard({ products, invoices, onNavigate }: { products: Product[]; in
     return { date: day, revenue: paidTotal }
   })
   return <>
+    {lowStock > 0 && <div className="notice notice-error" role="status">
+      {lowStock} продукта са на или под минималната наличност{locationName ? ` в ${locationName}` : ''}.
+      {canManageStock && <button type="button" className="text-button" onClick={() => onNavigate('purchases')}>Преглед на доставките</button>}
+    </div>}
     <section className="stats-grid">
       <StatCard label="Общо приходи" value={money(revenue)} change="Платени фактури" note={`${invoices.filter((i) => i.status === 'paid').length} платени`} icon={Wallet} color="violet" />
       <StatCard label="Поръчки" value={String(invoices.length)} change="Всички записи" note="фактури в системата" icon={ShoppingBag} color="blue" />
@@ -515,8 +527,8 @@ function Dashboard({ products, invoices, onNavigate }: { products: Product[]; in
         <InvoiceTable invoices={invoices.slice(0, 4)} />
       </div>
       <div className="panel stock-panel">
-        <div className="panel-heading"><div><h2>Ниски наличности</h2><p>Продукти за презареждане</p></div><button className="more-btn" onClick={() => onNavigate('inventory')} aria-label="Виж склада"><ArrowUpRight size={17} /></button></div>
-        {products.filter(isLowStock).slice(0, 3).map((product) => <div className="stock-item" key={product.id}><ProductImage className="product-thumb stock-product-image" imageUrl={product.image_url} alt={product.name} /><div className="stock-copy"><strong>{product.name}</strong><small>{product.sku}</small></div><span className={`stock-qty ${product.stock <= 8 ? 'critical' : ''}`}>{product.stock} бр.</span></div>)}
+        <div className="panel-heading"><div><h2>Ниски наличности</h2><p>{locationName ? `За презареждане в ${locationName}` : 'Продукти за презареждане'}</p></div><button className="more-btn" onClick={() => onNavigate('inventory')} aria-label="Виж склада"><ArrowUpRight size={17} /></button></div>
+        {lowStockProducts.slice(0, 3).map((product) => <div className="stock-item" key={product.id}><ProductImage className="product-thumb stock-product-image" imageUrl={product.image_url} alt={product.name} /><div className="stock-copy"><strong>{product.name}</strong><small>{product.sku} · поръчай поне {product.minimumOrderQuantity} бр., за да е над прага</small></div><span className={`stock-qty ${product.currentStock <= 8 ? 'critical' : ''}`}>{product.currentStock} бр.</span></div>)}
         {!lowStock && <div className="empty-note"><Check size={17} /> Всички продукти са с достатъчна наличност.</div>}
         <button className="stock-link" onClick={() => onNavigate('inventory')}>Отвори склада <ChevronRight size={15} /></button>
       </div>
@@ -544,7 +556,7 @@ function Status({ status }: { status: string }) {
   return <span className={`status-badge ${status}`}>{status === 'paid' && <Check size={11} />}{labels[status] || status}</span>
 }
 
-function ProductsView({ products, onAdd, onEdit, onPrint, canEdit }: { products: Product[]; onAdd: () => void; onEdit: (product: Product) => void; onPrint: (product: Product) => void; canEdit: boolean }) {
+function ProductsView({ products, onAdd, onEdit, onPrint, canAdd, canEdit }: { products: Product[]; onAdd: () => void; onEdit: (product: Product) => void; onPrint: (product: Product) => void; canAdd: boolean; canEdit: boolean }) {
   return <section className="panel data-panel product-data-panel">
     <div className="data-toolbar"><div><h2>Продуктов каталог</h2><p>{products.length} продукта · снимки, характеристики и наличност</p></div></div>
     <DataTable title="Продукти" rows={products} rowKey={(row) => row.id} empty="Няма продукти за показване." columns={[
@@ -562,7 +574,7 @@ function ProductsView({ products, onAdd, onEdit, onPrint, canEdit }: { products:
         {product.locations && <p>По обекти: {product.locations.map((location) => `${location.name}: ${location.stock} бр.`).join(' · ')}</p>}
         <div className="product-card-actions"><button className="button button-outline" onClick={() => onPrint(product)}><Printer size={16} /> Етикет</button>{canEdit && <button className="button button-outline" onClick={() => onEdit(product)}><Pencil size={16} /> Редактирай</button>}</div>
       </article>} />
-    {canEdit && <button className="floating-add" onClick={onAdd}><Plus size={16} /> Нов продукт</button>}
+    {canAdd && <button className="floating-add" onClick={onAdd}><Plus size={16} /> Нов продукт</button>}
   </section>
 }
 
@@ -628,7 +640,21 @@ function InvoicesView({ invoices, onPay, onDetails }: { invoices: Invoice[]; onP
   return <section className="panel data-panel"><div className="data-toolbar"><div><h2>Всички фактури</h2><p>Следете статуса и плащанията</p></div></div><InvoiceTable invoices={invoices} onPay={onPay} onDetails={onDetails} /></section>
 }
 
-function CreateModal({ section, product, customer, imageMaxMb, error, busy, onClose, onSubmit }: { section: Section; product: Product | null; customer: Customer | null; imageMaxMb: number; error: string; busy: boolean; onClose: () => void; onSubmit: (data: FormData) => void }) {
+function CreateModal({ section, product, customer, imageMaxMb, error, busy, locations, stockLocationId, canSelectStockLocation, canEnterInitialStock, onStockLocationChange, onClose, onSubmit }: {
+  section: Section
+  product: Product | null
+  customer: Customer | null
+  imageMaxMb: number
+  error: string
+  busy: boolean
+  locations: Location[]
+  stockLocationId: string
+  canSelectStockLocation: boolean
+  canEnterInitialStock: boolean
+  onStockLocationChange: (locationId: string) => void
+  onClose: () => void
+  onSubmit: (data: FormData) => void
+}) {
   const type = section === 'customers' ? 'customer' : 'product'
   const title = type === 'customer' ? customer ? 'Редактиране на клиент' : 'Нов клиент' : product ? 'Редактиране на продукт' : 'Нов продукт'
   const [previewUrl, setPreviewUrl] = useState(product?.image_url || '')
@@ -669,7 +695,12 @@ function CreateModal({ section, product, customer, imageMaxMb, error, busy, onCl
             <Field label="Име на продукта" name="name" placeholder="Напр. LED панел 60×60" defaultValue={product?.name || ''} required />
             <div className="field-row"><Field label="Номер на продукта (SKU)" name="sku" placeholder="Автоматичен при празно поле" defaultValue={product?.sku || ''} required={Boolean(product)} /><Field label="Категория" name="category" placeholder="Осветление" defaultValue={product?.category || ''} required /></div>
             {!product && <small className="auth-help">Оставете номера празен, за да се генерира автоматично при запазване, или въведете собствен. Номерът е различен от баркода.</small>}
-            <div className="field-row">{product ? <div className="stock-readonly"><span>Наличност</span><strong>{product.stock} бр.</strong><small>Променя се през модула „Склад“.</small></div> : <Field label="Начална наличност" name="stock" type="number" min="0" step="1" placeholder="0" required />}<Field label="Цена (EUR)" name="price" type="number" min="0" step="0.01" placeholder="0.00" defaultValue={product?.price ?? ''} required /></div>
+            {!product && locations.length > 0 && <><label className="form-field"><span>Обект за началната наличност</span>{canSelectStockLocation
+              ? <select value={stockLocationId} onChange={(event) => onStockLocationChange(event.target.value)} required><option value="" disabled>Изберете обект</option>{locations.map((location) => <option key={location.id} value={location.id}>{location.name}</option>)}</select>
+              : <input value={locations.find((location) => String(location.id) === stockLocationId)?.name || 'Назначеният обект'} readOnly />}</label><small className="auth-help">Началното количество ще се запише директно в този обект.</small></>}
+            <div className="field-row">{product ? <div className="stock-readonly"><span>Наличност</span><strong>{product.stock} бр.</strong><small>Променя се през модула „Склад“.</small></div> : canEnterInitialStock
+              ? <Field label="Начална наличност" name="stock" type="number" min="0" step="1" placeholder="0" required />
+              : <div className="stock-readonly"><span>Начална наличност</span><strong>0 бр.</strong><small>Добавете количество при приемане на доставка.</small><input type="hidden" name="stock" value="0" /></div>}<Field label="Цена (EUR)" name="price" type="number" min="0" step="0.01" placeholder="0.00" defaultValue={product?.price ?? ''} required /></div>
             <Field label="Праг за ниска наличност (бр.)" name="low_stock_threshold" type="number" min="0" max="2147483647" step="1" defaultValue={product?.low_stock_threshold ?? 5} required />
             <small className="auth-help">Предупреждение при наличност, равна на или по-малка от този праг.</small>
             <Field label="Баркод" name="barcode" placeholder="EAN / UPC" defaultValue={product?.barcode || ''} />

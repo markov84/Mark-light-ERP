@@ -27,8 +27,13 @@ type StockTransfer = {
   destination_location_id: Id
   destination_location_name: string
   created_at: string
+  status: 'in_transit' | 'received'
+  received_at: string | null
 }
-type StockTransferResponse = Pick<StockTransfer, 'id' | 'product_id' | 'quantity' | 'source_location_id' | 'destination_location_id' | 'created_at'>
+type StockTransferResponse = Pick<StockTransfer, 'id' | 'product_id' | 'quantity' | 'source_location_id' | 'destination_location_id' | 'created_at' | 'status' | 'received_at'>
+type StocktakeItem = { product_id: Id; product_name: string; sku: string; system_quantity: number; counted_quantity: number; difference: number }
+type Stocktake = { id: Id; location_id: Id; location_name: string; created_by: Id; created_by_name: string; created_at: string; items: StocktakeItem[] }
+type StocktakeDraftLine = { product_id: string; product_name: string; sku: string; system_quantity: number; counted_quantity: number }
 type FinanceData = {
   summary: { received_this_month: number; receivables: number; purchases_this_month: number; expenses_this_month: number }
   payments: { id: Id; amount: number; payment_date: string; method: string; invoice_number: string | null; order_number: string | null; customer_name: string }[]
@@ -46,6 +51,7 @@ type CustomerMode = 'anonymous' | 'named' | 'registered'
 const money = (value: number) => new Intl.NumberFormat('bg-BG', { style: 'currency', currency: 'EUR', maximumFractionDigits: 2 }).format(Number(value) || 0)
 const dateLabel = (value: string | null) => value ? new Intl.DateTimeFormat('bg-BG', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(value)) : '—'
 const transferDateLabel = (value: string) => new Intl.DateTimeFormat('bg-BG', { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(value))
+const transferStatusLabels: Record<StockTransfer['status'], string> = { in_transit: 'На път', received: 'Приет' }
 const labels: Record<string, string> = { pending: 'Очаква', ordered: 'Очаква доставка', received: 'Получена', shipped: 'Изпратена', cancelled: 'Отказана' }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -92,12 +98,14 @@ export default function Operations({
   const [sales, setSales] = useState<SalesOrder[]>([])
   const [movements, setMovements] = useState<Movement[]>([])
   const [transfers, setTransfers] = useState<StockTransfer[]>([])
+  const [stocktakes, setStocktakes] = useState<Stocktake[]>([])
   const [transferReceipt, setTransferReceipt] = useState<StockTransfer | null>(null)
+  const [stocktakePrint, setStocktakePrint] = useState<Stocktake | null>(null)
   const [scannedProducts, setScannedProducts] = useState<Product[]>([])
   const [finance, setFinance] = useState<FinanceData | null>(null)
   const [reports, setReports] = useState<ReportData | null>(null)
   const [modal, setModal] = useState(false)
-  const [inventoryModal, setInventoryModal] = useState<'location' | 'transfer' | null>(null)
+  const [inventoryModal, setInventoryModal] = useState<'location' | 'transfer' | 'stocktake' | null>(null)
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -105,6 +113,8 @@ export default function Operations({
   const [reloadKey, setReloadKey] = useState(0)
   const [lines, setLines] = useState<LineDraft[]>([])
   const [stockProductId, setStockProductId] = useState('')
+  const [stocktakeLines, setStocktakeLines] = useState<StocktakeDraftLine[]>([])
+  const [stocktakeProductId, setStocktakeProductId] = useState('')
   const [inventoryLookupProductId, setInventoryLookupProductId] = useState('')
   const [scanFeedback, setScanFeedback] = useState<{ message: string; error: boolean } | null>(null)
   const [pendingProductCode, setPendingProductCode] = useState('')
@@ -133,12 +143,14 @@ export default function Operations({
         }
         if (section === 'sales') setSales(await requestJson<SalesOrder[]>('/api/sales-orders'))
         if (section === 'inventory') {
-          const [movementRows, transferRows] = await Promise.all([
+          const [movementRows, transferRows, stocktakeRows] = await Promise.all([
             requestJson<Movement[]>('/api/stock-movements'),
             requestJson<StockTransfer[]>('/api/stock-transfers'),
+            requestJson<Stocktake[]>('/api/stocktakes'),
           ])
           setMovements(movementRows)
           setTransfers(transferRows)
+          setStocktakes(stocktakeRows)
         }
         if (section === 'finance') {
           const [financeRows, supplierRows] = await Promise.all([
@@ -231,6 +243,10 @@ export default function Operations({
 
   async function submitInventory(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (inventoryModal === 'stocktake' && !stocktakeReady) {
+      setError('Добавете поне един продукт и проверете преброените количества.')
+      return
+    }
     const form = new FormData(event.currentTarget)
     const isLocation = inventoryModal === 'location'
     setBusy(true)
@@ -242,7 +258,7 @@ export default function Operations({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: form.get('name') }),
         })
-      } else {
+      } else if (inventoryModal === 'transfer') {
         const result = await requestJson<StockTransferResponse>('/api/stock-transfers', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -266,13 +282,42 @@ export default function Operations({
         }
         setTransfers((current) => [transfer, ...current.filter((item) => String(item.id) !== String(transfer.id))])
         setTransferReceipt(transfer)
+      } else {
+        const stocktake = await requestJson<Stocktake>('/api/stocktakes', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            items: stocktakeLines.map((line) => ({
+              product_id: Number(line.product_id),
+              counted_quantity: line.counted_quantity,
+            })),
+          }),
+        })
+        setStocktakes((current) => [stocktake, ...current.filter((item) => String(item.id) !== String(stocktake.id))])
+        setStocktakePrint(stocktake)
       }
       setInventoryModal(null)
-      setNotice(isLocation ? 'Обектът е създаден.' : 'Трансферът е записан.')
+      setNotice(isLocation ? 'Обектът е създаден.' : inventoryModal === 'transfer' ? 'Трансферът е изпратен и очаква приемане в получаващия обект.' : 'Инвентаризацията е записана и наличностите са обновени.')
       setReloadKey((value) => value + 1)
       onChanged()
     } catch (submitError) {
       setError(submitError instanceof Error ? submitError.message : 'Операцията не беше записана.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function receiveTransfer(transfer: StockTransfer) {
+    setBusy(true)
+    setError('')
+    try {
+      const result = await requestJson<StockTransferResponse>('/api/stock-transfers/' + transfer.id + '/receive', { method: 'POST' })
+      setTransfers((current) => current.map((item) => String(item.id) === String(transfer.id) ? { ...item, status: result.status, received_at: result.received_at } : item))
+      setNotice('Трансфер № ' + transfer.id + ' е приет и наличността е обновена.')
+      setReloadKey((value) => value + 1)
+      onChanged()
+    } catch (actionError) {
+      setError(actionError instanceof Error ? actionError.message : 'Трансферът не беше приет.')
     } finally {
       setBusy(false)
     }
@@ -288,7 +333,7 @@ export default function Operations({
       )
       setRetailToComplete(null)
       setNotice(type === 'purchase'
-        ? `Покупка ${order.number} е приета и наличностите са обновени.`
+        ? `Доставка ${order.number} е приета и наличностите са обновени.`
         : result.invoice_number
           ? `Поръчката е изпратена. Създадена е оперативна фактура ${result.invoice_number}.`
           : `Продажба ${order.number} е завършена без фактура. ${Number(order.total) > 0 ? 'Плащането е записано.' : 'Сумата е нула и няма записано плащане.'} Системата не издава касов бон.`)
@@ -309,8 +354,8 @@ export default function Operations({
   const missingRequiredChoice = (['sales', 'purchases', 'inventory'].includes(section) && !availableProducts.length) ||
     (section === 'purchases' && !suppliers.length) || (section === 'sales' && customerMode === 'registered' && !customers.length) ||
     (['sales', 'purchases'].includes(section) && !lines.length)
-  const title = section === 'sales' ? 'Поръчки от клиенти' : section === 'purchases' ? 'Поръчки към доставчици' : section === 'suppliers' ? 'Доставчици' : section === 'inventory' ? 'Складови движения' : section === 'finance' ? 'Финансов преглед' : 'Бизнес отчети'
-  const addLabel = section === 'sales' ? 'Нова поръчка' : section === 'purchases' ? 'Нова покупка' : section === 'suppliers' ? 'Нов доставчик' : section === 'inventory' ? 'Корекция на склад' : 'Нов разход'
+  const title = section === 'sales' ? 'Поръчки от клиенти' : section === 'purchases' ? 'Доставки и приемане' : section === 'suppliers' ? 'Доставчици' : section === 'inventory' ? 'Складови движения' : section === 'finance' ? 'Финансов преглед' : 'Бизнес отчети'
+  const addLabel = section === 'sales' ? 'Нова поръчка' : section === 'purchases' ? 'Нова доставка' : section === 'suppliers' ? 'Нов доставчик' : section === 'inventory' ? 'Корекция на склад' : 'Нов разход'
   const supplierOptions: [string, string][] = [
     ['', 'Без доставчик'],
     ...suppliers.map((supplier): [string, string] => [String(supplier.id), supplier.company_name || supplier.name]),
@@ -324,7 +369,10 @@ export default function Operations({
   const visibleSales = sales.filter((order) => matches(order.number, order.customer_name, order.status))
   const visibleTransfers = transfers.filter((transfer) => matches(transfer.id.toString(), transfer.product_name, transfer.sku, transfer.source_location_name, transfer.destination_location_name))
   const visibleMovements = movements.filter((movement) => matches(movement.product_name, movement.sku, movement.barcode, movement.reason, movement.reference))
+  const visibleStocktakes = stocktakes.filter((stocktake) => String(stocktake.location_id) === locationId)
   const stockProduct = availableProducts.find((product) => String(product.id) === stockProductId)
+  const stocktakeReady = stocktakeLines.length > 0 && stocktakeLines.every((line) =>
+    Number.isSafeInteger(line.counted_quantity) && line.counted_quantity >= 0 && line.counted_quantity <= 2147483647)
   const localProducts = availableProducts.map((product) => ({
     ...product,
     stock: product.locations?.find((location) => String(location.id) === locationId)?.stock ?? 0,
@@ -364,6 +412,57 @@ export default function Operations({
       if (selectForStockForm) setStockProductId(String(product.id))
       else setInventoryLookupProductId(String(product.id))
       setScanFeedback({ message: `Намерен е продуктът „${product.name}“.`, error: false })
+    } catch (scanError) {
+      setScanFeedback({ message: scanError instanceof Error ? scanError.message : 'Продуктът не може да бъде намерен.', error: true })
+    } finally {
+      setProductScanBusy(false)
+    }
+  }
+
+  function addStocktakeProduct(product: Product, scanned = true) {
+    const productId = String(product.id)
+    const existing = stocktakeLines.find((line) => line.product_id === productId)
+    if (existing) {
+      if (!scanned) {
+        setScanFeedback({ message: `${product.name} вече е добавен в инвентаризацията.`, error: true })
+        return
+      }
+      if (existing.counted_quantity >= 2147483647) {
+        setScanFeedback({ message: 'Броят на продукта надхвърля допустимата наличност.', error: true })
+        return
+      }
+      setStocktakeLines((current) => current.map((line) =>
+        line.product_id === productId ? { ...line, counted_quantity: line.counted_quantity + 1 } : line))
+      setScanFeedback({ message: `Броят на „${product.name}“ е увеличен с 1.`, error: false })
+      return
+    }
+    if (stocktakeLines.length >= 500) {
+      setScanFeedback({ message: 'В една инвентаризация могат да има най-много 500 продукта.', error: true })
+      return
+    }
+    const systemQuantity = Number(product.locations?.find((location) => String(location.id) === locationId)?.stock ?? 0)
+    setStocktakeLines((current) => [...current, {
+      product_id: productId,
+      product_name: product.name,
+      sku: product.sku,
+      system_quantity: systemQuantity,
+      counted_quantity: scanned ? 1 : 0,
+    }])
+    setScanFeedback({ message: `${product.name} е добавен${scanned ? ' с отчетено количество 1' : ''}.`, error: false })
+  }
+
+  async function scanStocktakeProduct(code: string) {
+    if (productScanBusy) return
+    setProductScanBusy(true)
+    setScanFeedback(null)
+    try {
+      const product = await findProductByCode(code)
+      if (!product) {
+        setScanFeedback({ message: `Не е намерен продукт с код „${code}“.`, error: true })
+        return
+      }
+      cacheScannedProduct(product)
+      addStocktakeProduct(product)
     } catch (scanError) {
       setScanFeedback({ message: scanError instanceof Error ? scanError.message : 'Продуктът не може да бъде намерен.', error: true })
     } finally {
@@ -461,6 +560,7 @@ export default function Operations({
       <div className="operation-actions">
         <button className="button button-outline small-button" onClick={() => setReloadKey((value) => value + 1)} disabled={loading}><RotateCw size={14} /> Обнови</button>
         {section === 'inventory' && canManageLocations && <button className="button button-outline small-button" onClick={() => { setError(''); setInventoryModal('location') }}><Plus size={15} /> Нов обект</button>}
+        {section === 'inventory' && <button className="button button-outline small-button" onClick={() => { setError(''); setScanFeedback(null); setStocktakeLines([]); setStocktakeProductId(''); setInventoryModal('stocktake') }} disabled={!availableProducts.length}><Check size={15} /> Инвентаризация</button>}
         {section === 'inventory' && <button className="button button-outline small-button" onClick={() => { setError(''); setStockProductId(''); setScanFeedback(null); setInventoryModal('transfer') }} disabled={!availableProducts.length || locations.length < 2}><Truck size={15} /> Прехвърляне</button>}
         {canCreate && <button className="button button-primary small-button" onClick={openModal}><Plus size={15} /> {addLabel}</button>}
       </div>
@@ -484,7 +584,9 @@ export default function Operations({
         { label: 'По обекти', value: (row) => row.locations?.map((location) => `${location.name}: ${location.stock} бр.`).join(' · ') || '—' },
       ]} />
       <div className="operation-subheading"><h3>Трансфери между обекти</h3></div>
-      <TransferTable transfers={visibleTransfers} onPrint={setTransferReceipt} />
+      <TransferTable transfers={visibleTransfers} locationId={locationId} busy={busy} onReceive={(transfer) => void receiveTransfer(transfer)} onPrint={setTransferReceipt} />
+      <div className="operation-subheading"><h3>Инвентаризации</h3></div>
+      <StocktakeTable stocktakes={visibleStocktakes} onPrint={setStocktakePrint} />
       <div className="operation-subheading"><h3>Складови движения</h3></div>
       <MovementTable movements={visibleMovements} />
     </>}
@@ -494,20 +596,46 @@ export default function Operations({
     {!loading && section === 'reports' && !reports && <EmptyState text="Няма отчети за показване." />}
     {inventoryModal && <div className="modal-backdrop">
       <section className="modal" role="dialog" aria-modal="true" aria-labelledby="inventory-action-title">
-        <div className="modal-header"><h2 id="inventory-action-title">{inventoryModal === 'location' ? 'Нов обект' : 'Прехвърляне на стока'}</h2><button className="icon-btn" type="button" disabled={busy} onClick={() => setInventoryModal(null)} aria-label="Затвори"><X size={18} /></button></div>
+        <div className="modal-header"><h2 id="inventory-action-title">{inventoryModal === 'location' ? 'Нов обект' : inventoryModal === 'transfer' ? 'Прехвърляне на стока' : 'Инвентаризация'}</h2><button className="icon-btn" type="button" disabled={busy} onClick={() => setInventoryModal(null)} aria-label="Затвори"><X size={18} /></button></div>
         <form onSubmit={(event) => void submitInventory(event)}>
           <div className="modal-fields">
-            {inventoryModal === 'location' ? <Input label="Име на обекта" name="name" minLength={2} maxLength={120} required /> : <>
+            {inventoryModal === 'location' ? <Input label="Име на обекта" name="name" minLength={2} maxLength={120} required /> : inventoryModal === 'transfer' ? <>
               <p>От: <strong>{locations.find((location) => String(location.id) === locationId)?.name}</strong></p>
               <Select label="Към обект" name="destination_id" required options={locations.filter((location) => String(location.id) !== locationId).map((location) => [String(location.id), location.name])} />
               <ProductCodeScanner label="Сканирай продукт за трансфера" disabled={productScanBusy} onDetected={(code) => void scanInventoryProduct(code, true)} />
               {scanFeedback && <div className={`notice ${scanFeedback.error ? 'notice-error' : ''}`} role={scanFeedback.error ? 'alert' : 'status'}>{scanFeedback.message}</div>}
               <Select label="Продукт" name="product_id" required value={stockProductId} onChange={(event) => setStockProductId(event.target.value)} options={localProducts.map((product) => [String(product.id), `${product.name} · ${product.sku} · ${product.stock} бр.`])} />
               <Input label="Количество" name="quantity" type="number" min="1" step="1" required />
+            </> : <>
+              <p>Обект: <strong>{locations.find((location) => String(location.id) === locationId)?.name}</strong></p>
+              <p>Сканирайте всеки продукт: повторното сканиране увеличава преброеното количество с 1. Можете и да въведете общия брой ръчно.</p>
+              <ProductCodeScanner label="Сканирай продукт за инвентаризация" disabled={productScanBusy} onDetected={(code) => void scanStocktakeProduct(code)} />
+              {scanFeedback && <div className={`notice ${scanFeedback.error ? 'notice-error' : ''}`} role={scanFeedback.error ? 'alert' : 'status'}>{scanFeedback.message}</div>}
+              <div className="field-row">
+                <Select label="Добави продукт ръчно" value={stocktakeProductId} onChange={(event) => setStocktakeProductId(event.target.value)} options={availableProducts.map((product) => [String(product.id), `${product.name} · ${product.sku}`])} />
+                <button className="button button-outline" type="button" disabled={!stocktakeProductId} onClick={() => {
+                  const product = availableProducts.find((item) => String(item.id) === stocktakeProductId)
+                  if (product) addStocktakeProduct(product, false)
+                }}>Добави продукт</button>
+              </div>
+              {stocktakeLines.length > 0
+                ? <div className="table-scroll"><table><thead><tr><th>Продукт</th><th>Система</th><th>Преброено</th><th>Разлика</th><th></th></tr></thead><tbody>
+                  {stocktakeLines.map((line) => <tr key={line.product_id}>
+                    <td>{line.product_name}<small>{line.sku}</small></td>
+                    <td>{line.system_quantity}</td>
+                    <td><input aria-label={`Преброено: ${line.product_name}`} type="number" min="0" max="2147483647" step="1" value={line.counted_quantity} onChange={(event) => {
+                      const count = event.target.value === '' ? 0 : Number(event.target.value)
+                      setStocktakeLines((current) => current.map((item) => item.product_id === line.product_id ? { ...item, counted_quantity: count } : item))
+                    }} /></td>
+                    <td>{line.counted_quantity - line.system_quantity}</td>
+                    <td><button className="icon-btn" type="button" aria-label={`Премахни ${line.product_name}`} onClick={() => setStocktakeLines((current) => current.filter((item) => item.product_id !== line.product_id))}><X size={15} /></button></td>
+                  </tr>)}
+                </tbody></table></div>
+                : <div className="empty-note">Сканирайте или добавете продукт, за да започнете преброяването.</div>}
             </>}
             {error && <div className="notice notice-error" role="alert">{error}</div>}
           </div>
-          <div className="modal-actions"><button type="button" className="button button-outline" disabled={busy} onClick={() => setInventoryModal(null)}>Отказ</button><button type="submit" className="button button-primary" disabled={busy}>{busy ? 'Запазване…' : 'Запази'}</button></div>
+          <div className="modal-actions"><button type="button" className="button button-outline" disabled={busy} onClick={() => setInventoryModal(null)}>Отказ</button><button type="submit" className="button button-primary" disabled={busy || (inventoryModal === 'stocktake' && !stocktakeReady)}>{busy ? 'Запазване…' : inventoryModal === 'stocktake' ? 'Запиши и обнови наличностите' : 'Запази'}</button></div>
         </form>
       </section>
     </div>}
@@ -519,12 +647,33 @@ export default function Operations({
           <div className="transfer-meta">
             <div><span>Изпращащ обект</span><strong>{transferReceipt.source_location_name}</strong></div>
             <div><span>Получаващ обект</span><strong>{transferReceipt.destination_location_name}</strong></div>
+            <div><span>Статус</span><strong>{transferStatusLabels[transferReceipt.status]}</strong></div>
+            {transferReceipt.received_at && <div><span>Приет на</span><strong>{transferDateLabel(transferReceipt.received_at)}</strong></div>}
           </div>
           <div className="table-scroll invoice-document-table"><table><thead><tr><th>№</th><th>ПРОДУКТ</th><th>SKU</th><th>КОЛИЧЕСТВО</th></tr></thead><tbody><tr><td>1</td><td>{transferReceipt.product_name}</td><td>{transferReceipt.sku || '—'}</td><td>{transferReceipt.quantity} бр.</td></tr></tbody></table></div>
           <div className="transfer-signatures"><div><span>Предал</span></div><div><span>Приел</span></div></div>
           <p className="invoice-disclaimer">Документът удостоверява вътрешно преместване на стока. Не е данъчна фактура или касов бон.</p>
         </div>
         <div className="modal-actions"><button className="button button-outline" onClick={() => setTransferReceipt(null)}>Затвори</button><button className="button button-primary" onClick={() => window.print()}><Printer size={16} /> Печат</button></div>
+      </section>
+    </div>, document.body)}
+    {stocktakePrint && createPortal(<div className="modal-backdrop invoice-dialog" onMouseDown={(event) => { if (event.target === event.currentTarget) setStocktakePrint(null) }}>
+      <section className="modal invoice-detail-modal" role="dialog" aria-modal="true" aria-labelledby="stocktake-document-title">
+        <div className="modal-header"><div><span className="modal-kicker">MARK LIGHT ERP</span><h2 id="stocktake-document-title">Протокол за инвентаризация</h2></div><button className="icon-btn" onClick={() => setStocktakePrint(null)} aria-label="Затвори"><X size={18} /></button></div>
+        <div className="invoice-document">
+          <div className="invoice-document-head"><div><img className="invoice-logo" src={logo} alt="MARK LIGHT Lighting Trade" /><p>Вътрешен складов документ</p></div><div><h2>ПРОТОКОЛ ЗА ИНВЕНТАРИЗАЦИЯ</h2><strong>№ {stocktakePrint.id}</strong><p>Дата: {transferDateLabel(stocktakePrint.created_at)}</p></div></div>
+          <div className="transfer-meta">
+            <div><span>Обект</span><strong>{stocktakePrint.location_name}</strong></div>
+            <div><span>Съставил</span><strong>{stocktakePrint.created_by_name}</strong></div>
+            <div><span>Брой продукти</span><strong>{stocktakePrint.items.length}</strong></div>
+          </div>
+          <div className="table-scroll invoice-document-table"><table><thead><tr><th>№</th><th>ПРОДУКТ</th><th>SKU</th><th>ПО СИСТЕМА</th><th>ПРЕБРОЕНО</th><th>РАЗЛИКА</th></tr></thead><tbody>
+            {stocktakePrint.items.map((item, index) => <tr key={item.product_id}><td>{index + 1}</td><td>{item.product_name}</td><td>{item.sku || '—'}</td><td>{item.system_quantity}</td><td>{item.counted_quantity}</td><td>{item.difference > 0 ? `+${item.difference}` : item.difference}</td></tr>)}
+          </tbody></table></div>
+          <div className="transfer-signatures"><div><span>Извършил преброяването</span></div><div><span>Проверил</span></div></div>
+          <p className="invoice-disclaimer">Документът удостоверява физическо преброяване и корекция на складовите наличности. Не е данъчна фактура или касов бон.</p>
+        </div>
+        <div className="modal-actions"><button className="button button-outline" onClick={() => setStocktakePrint(null)}>Затвори</button><button className="button button-primary" onClick={() => window.print()}><Printer size={16} /> Печат</button></div>
       </section>
     </div>, document.body)}
     {retailToComplete && <div className="modal-backdrop">
@@ -563,9 +712,9 @@ export default function Operations({
             </>}
             {section === 'purchases' && <>
               <Select label="Доставчик" name="supplier_id" required options={suppliers.map((supplier): [string, string] => [String(supplier.id), supplier.company_name || supplier.name])} />
-              {!suppliers.length && <span className="form-hint">Добавете доставчик, преди да създадете покупка.</span>}
+              {!suppliers.length && <span className="form-hint">Добавете доставчик, преди да създадете доставка.</span>}
               <Input label="Очаквана дата на доставка" name="expected_date" type="date" />
-              <div className="invoice-note">Автоматично се попълва продажната цена от каталога. Проверете и при нужда въведете цената на доставчика.</div>
+              <div className="invoice-note">Автоматично се попълва продажната цена от каталога. Проверете и при нужда въведете цената от документа на доставчика.</div>
               <OrderLines products={localProducts} lines={lines} setLines={setLines} priceLabel="Цена на придобиване (EUR)" onScan={(code) => void scanOrderProduct(code)} scanBusy={productScanBusy} scanFeedback={scanFeedback} />
               <Input label="Бележки" name="notes" />
             </>}
@@ -622,14 +771,14 @@ function SuppliersTable({ suppliers }: { suppliers: Supplier[] }) {
 }
 
 function PurchasesTable({ purchases, busy, onReceive }: { purchases: Purchase[]; busy: boolean; onReceive: (order: Purchase) => void }) {
-  return <DataTable title="Покупки" rows={purchases} rowKey={(row) => row.id} empty="Няма поръчки към доставчици." columns={[
+  return <DataTable title="Доставки и приемане" rows={purchases} rowKey={(row) => row.id} empty="Няма документи за доставка." columns={[
     { label: 'Номер', value: (row) => row.number }, { label: 'Доставчик', value: (row) => row.supplier_name },
     { label: 'Обект', value: (row) => row.location_name || 'Неизвестен' },
     { label: 'Поръчана', value: (row) => dateLabel(row.order_date), sortValue: (row) => row.order_date },
     { label: 'Очаквана', value: (row) => dateLabel(row.expected_date), sortValue: (row) => row.expected_date },
     { label: 'Стойност (EUR)', value: (row) => Number(row.total), render: (row) => money(row.total) },
     { label: 'Статус', value: (row) => labels[row.status] || row.status, render: (row) => <span className={`status-badge ${row.status === 'received' ? 'paid' : row.status === 'cancelled' ? 'overdue' : 'pending'}`}>{labels[row.status] || row.status}</span> },
-  ]} actions={(row) => row.status === 'ordered' && <button className="button button-outline small-button" onClick={() => onReceive(row)} disabled={busy}><Check size={13} /> Приеми</button>} />
+  ]} actions={(row) => row.status === 'ordered' && <button className="button button-outline small-button" onClick={() => onReceive(row)} disabled={busy}><Check size={13} /> Приеми доставка</button>} />
 }
 
 function SalesTable({ sales, busy, onShip }: { sales: SalesOrder[]; busy: boolean; onShip: (order: SalesOrder) => void }) {
@@ -653,7 +802,7 @@ function MovementTable({ movements }: { movements: Movement[] }) {
   ]} />
 }
 
-function TransferTable({ transfers, onPrint }: { transfers: StockTransfer[]; onPrint: (transfer: StockTransfer) => void }) {
+function TransferTable({ transfers, locationId, busy, onReceive, onPrint }: { transfers: StockTransfer[]; locationId: string; busy: boolean; onReceive: (transfer: StockTransfer) => void; onPrint: (transfer: StockTransfer) => void }) {
   return <DataTable title="Трансфери" rows={transfers} rowKey={(row) => row.id} empty="Няма извършени трансфери." columns={[
     { label: 'Документ', value: (row) => `Трансфер № ${row.id}` },
     { label: 'Дата', value: (row) => transferDateLabel(row.created_at), sortValue: (row) => row.created_at },
@@ -661,7 +810,20 @@ function TransferTable({ transfers, onPrint }: { transfers: StockTransfer[]; onP
     { label: 'Към', value: (row) => row.destination_location_name },
     { label: 'Продукт', value: (row) => row.product_name },
     { label: 'Количество', value: (row) => `${row.quantity} бр.` },
-  ]} actions={(row) => <button className="button button-outline small-button" onClick={() => onPrint(row)} aria-label={`Печат на трансфер № ${row.id}`}><Printer size={14} /> Печат</button>} />
+    { label: 'Статус', value: (row) => transferStatusLabels[row.status], render: (row) => <span className={'status-badge ' + (row.status === 'received' ? 'paid' : 'pending')}>{transferStatusLabels[row.status]}</span> },
+  ]} actions={(row) => <>
+    {row.status === 'in_transit' && String(row.destination_location_id) === locationId && <button className="button button-outline small-button" onClick={() => onReceive(row)} disabled={busy} aria-label={'Приемане на трансфер № ' + row.id}><Check size={14} /> Приеми</button>}
+    <button className="button button-outline small-button" onClick={() => onPrint(row)} aria-label={`Печат на трансфер № ${row.id}`}><Printer size={14} /> Печат</button>
+  </>} />
+}
+
+function StocktakeTable({ stocktakes, onPrint }: { stocktakes: Stocktake[]; onPrint: (stocktake: Stocktake) => void }) {
+  return <DataTable title="Протоколи за инвентаризация" rows={stocktakes} rowKey={(row) => row.id} empty="Няма записани инвентаризации за този обект." columns={[
+    { label: 'Документ', value: (row) => `ИНВ-${row.id}` },
+    { label: 'Дата', value: (row) => transferDateLabel(row.created_at), sortValue: (row) => row.created_at },
+    { label: 'Продукти', value: (row) => row.items.length },
+    { label: 'Съставил', value: (row) => row.created_by_name },
+  ]} actions={(row) => <button className="button button-outline small-button" onClick={() => onPrint(row)} aria-label={`Печат на инвентаризация № ${row.id}`}><Printer size={14} /> Печат</button>} />
 }
 
 function FinanceView({ finance, search }: { finance: FinanceData; search: string }) {
@@ -673,7 +835,7 @@ function FinanceView({ finance, search }: { finance: FinanceData; search: string
     <div className="operation-stats">
       <Metric label="Получени този месец" value={money(summary.received_this_month)} />
       <Metric label="Вземания" value={money(summary.receivables)} />
-      <Metric label="Покупки този месец" value={money(summary.purchases_this_month)} />
+      <Metric label="Доставки този месец" value={money(summary.purchases_this_month)} />
       <Metric label="Разходи този месец" value={money(summary.expenses_this_month)} />
     </div>
     <div className="operation-subheading"><h3>Последни плащания</h3></div>

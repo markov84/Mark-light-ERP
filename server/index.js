@@ -8,7 +8,7 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { adjustLocationStock, LocationInventoryError, transferLocationStock } from './location-inventory.js'
+import { adjustLocationStock, createLocationStocktake, LocationInventoryError, receiveLocationTransfer, transferLocationStock } from './location-inventory.js'
 
 const { Pool } = pg
 const scrypt = promisify(scryptCallback)
@@ -264,6 +264,7 @@ function permissionForPath(routePath) {
     'sales-orders': 'sales',
     'stock-movements': 'inventory',
     'stock-transfers': 'inventory',
+    stocktakes: 'inventory',
     locations: 'products',
     'invoice-issuer': 'invoices',
     expenses: 'finance',
@@ -464,13 +465,24 @@ app.post('/api/stock-transfers', async (request, response) => {
   }
 })
 
+app.post('/api/stock-transfers/:id/receive', async (request, response) => {
+  try {
+    const transfer = await transaction((client) => receiveLocationTransfer(client, {
+      actor: request.erpUser, transferId: request.params.id, locationId: request.locationId,
+    }))
+    return response.json(transfer)
+  } catch (error) {
+    return databaseError(response, error, 'Трансферът не беше приет.')
+  }
+})
+
 app.get('/api/stock-transfers', async (request, response) => {
   try {
     const result = await pool.query(
       `SELECT t.id, t.product_id, p.name AS product_name, p.sku, t.quantity,
               t.source_location_id, source.name AS source_location_name,
               t.destination_location_id, destination.name AS destination_location_name,
-              t.created_at::text
+              t.created_at::text, t.status, t.received_at::text
        FROM stock_transfers t
        JOIN products p ON p.id = t.product_id
        JOIN locations source ON source.id = t.source_location_id
@@ -1021,6 +1033,42 @@ app.post('/api/stock-movements', async (request, response) => {
   }
 })
 
+app.get('/api/stocktakes', async (request, response) => {
+  try {
+    const result = await pool.query(
+      `SELECT st.id, st.location_id, l.name AS location_name, st.created_by, u.name AS created_by_name, st.created_at::text,
+              COALESCE((
+                SELECT json_agg(json_build_object(
+                  'product_id', si.product_id, 'product_name', p.name, 'sku', p.sku,
+                  'system_quantity', si.system_quantity, 'counted_quantity', si.counted_quantity, 'difference', si.difference
+                ) ORDER BY p.name, p.id)
+                FROM stocktake_items si JOIN products p ON p.id = si.product_id
+                WHERE si.stocktake_id = st.id
+              ), '[]'::json) AS items
+       FROM stocktakes st JOIN locations l ON l.id = st.location_id JOIN erp_users u ON u.id = st.created_by
+       WHERE ($1::bigint IS NULL OR st.location_id = $1)
+       ORDER BY st.created_at DESC, st.id DESC LIMIT 100`,
+      [request.locationScope],
+    )
+    return response.json(result.rows)
+  } catch (error) {
+    return databaseError(response, error, 'Инвентаризациите не могат да бъдат заредени.')
+  }
+})
+
+app.post('/api/stocktakes', async (request, response) => {
+  try {
+    const stocktake = await transaction((client) => createLocationStocktake(client, {
+      actor: request.erpUser,
+      locationId: request.locationId,
+      items: request.body?.items,
+    }))
+    return response.status(201).json(stocktake)
+  } catch (error) {
+    return databaseError(response, error, 'Инвентаризацията не беше записана.')
+  }
+})
+
 app.get('/api/purchases', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   try {
@@ -1043,7 +1091,7 @@ app.get('/api/purchases', async (request, response) => {
     )
     return response.json(result.rows)
   } catch (error) {
-    return databaseError(response, error, 'Покупките не могат да бъдат заредени.')
+    return databaseError(response, error, 'Доставките не могат да бъдат заредени.')
   }
 })
 
@@ -1081,17 +1129,17 @@ app.post('/api/purchases', async (request, response) => {
 app.post('/api/purchases/:id/receive', async (request, response) => {
   const purchaseId = Number(request.params.id)
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
-  if (!validId(purchaseId)) return response.status(400).json({ error: 'Невалиден номер на покупка.' })
+  if (!validId(purchaseId)) return response.status(400).json({ error: 'Невалиден номер на доставка.' })
   try {
     const order = await transaction(async (client) => {
       const found = await client.query('SELECT id, order_number, status, location_id FROM purchase_orders WHERE id = $1 FOR UPDATE', [purchaseId])
-      if (!found.rowCount) throw new HttpError(404, 'Покупката не съществува.')
+      if (!found.rowCount) throw new HttpError(404, 'Доставката не съществува.')
       if (found.rows[0].status !== 'ordered') throw new HttpError(409, 'Само поръчка със статус „Очаква доставка“ може да бъде приета.')
-      if (!validId(found.rows[0].location_id)) throw new HttpError(409, 'Покупката няма определен обект.')
-      if (request.locationScope !== null && Number(found.rows[0].location_id) !== request.locationScope) throw new HttpError(403, 'Нямате право да приемате покупки в този обект.')
+      if (!validId(found.rows[0].location_id)) throw new HttpError(409, 'Доставката няма определен обект.')
+      if (request.locationScope !== null && Number(found.rows[0].location_id) !== request.locationScope) throw new HttpError(403, 'Нямате право да приемате доставки в този обект.')
       const items = await client.query('SELECT product_id, quantity FROM purchase_order_items WHERE purchase_order_id = $1 ORDER BY product_id', [purchaseId])
       for (const item of items.rows) {
-        await adjustLocationStock(client, { actor: request.erpUser, productId: item.product_id, locationId: found.rows[0].location_id, change: item.quantity, reason: 'Получена покупка', reference: found.rows[0].order_number })
+        await adjustLocationStock(client, { actor: request.erpUser, productId: item.product_id, locationId: found.rows[0].location_id, change: item.quantity, reason: 'Получена доставка', reference: found.rows[0].order_number })
       }
       const updated = await client.query(
         `UPDATE purchase_orders SET status = 'received', received_at = now(), updated_at = now()
@@ -1102,7 +1150,7 @@ app.post('/api/purchases/:id/receive', async (request, response) => {
     })
     return response.json(order)
   } catch (error) {
-    return databaseError(response, error, 'Покупката не беше приета.')
+    return databaseError(response, error, 'Доставката не беше приета.')
   }
 })
 

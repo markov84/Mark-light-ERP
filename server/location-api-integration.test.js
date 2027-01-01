@@ -14,6 +14,8 @@ const db = new PGlite()
 await db.exec(await readFile(new URL('../database/schema.sql', import.meta.url), 'utf8'))
 await db.exec("SET mark_light.allow_location_migration = 'approved'")
 await db.exec(await readFile(new URL('../database/locations.sql', import.meta.url), 'utf8'))
+await db.exec(await readFile(new URL('../database/transfer-receiving.sql', import.meta.url), 'utf8'))
+await db.exec(await readFile(new URL('../database/stocktaking.sql', import.meta.url), 'utf8'))
 await db.exec(`
   INSERT INTO locations (code, name) VALUES ('shop', 'Test shop');
   INSERT INTO erp_users (name, email, password_hash, role, location_id)
@@ -71,6 +73,8 @@ test('location API keeps sales, purchases and transfers in the correct stock', a
     method: 'POST', body: { product_id: productId, destination_id: 2, quantity: 4 },
   })
   assert.equal(transfer.status, 201)
+  assert.equal(transfer.body.status, 'in_transit')
+  assert.equal((await request('/api/stock-transfers/' + transfer.body.id + '/receive', { token: 'warehouse-test', location: 2, method: 'POST' })).status, 200)
   const worker = { token: 'sales-test', location: 2 }
   assert.equal((await request('/api/products', { ...worker, location: 1 })).status, 403)
   assert.equal((await request(`/api/products/${productId}`, { ...worker, method: 'PUT', body: {} })).status, 403)
@@ -176,6 +180,23 @@ test('stock transfer records are printable and scoped to the employee location',
   assert.equal(warehouseTransfers.status, 200)
   assert.equal(warehouseTransfers.body.filter((transfer) => Number(transfer.product_id) === productId).length, 1)
   assert.equal((await request('/api/stock-transfers', { token: 'sales-test', location: 2 })).status, 403)
+
+  const receivePath = '/api/stock-transfers/' + firstTransfer.body.id + '/receive'
+  const receiver = { token: 'warehouse-test', location: 2, method: 'POST' }
+  assert.equal(productTransfers[0].status, 'in_transit')
+  assert.equal((await request(receivePath, { method: 'POST' })).status, 403)
+  assert.equal((await request(receivePath, { ...receiver, token: 'sales-test' })).status, 403)
+  assert.equal((await request('/api/stock-transfers/' + secondTransfer.body.id + '/receive', receiver)).status, 403)
+  const received = await request(receivePath, receiver)
+  assert.equal(received.status, 200)
+  assert.equal(received.body.status, 'received')
+  assert.equal((await request(receivePath, receiver)).status, 409)
+  const stock = await db.query('SELECT location_id::int, quantity FROM location_stock WHERE product_id = $1 AND location_id IN (1, 2) ORDER BY location_id', [productId])
+  assert.deepEqual(stock.rows, [{ location_id: 1, quantity: 1 }, { location_id: 2, quantity: 1 }])
+  const listed = await request('/api/stock-transfers', { token: 'warehouse-test', location: 2 })
+  const listedTransfer = listed.body.find((item) => Number(item.id) === Number(firstTransfer.body.id))
+  assert.equal(listedTransfer.status, 'received')
+  assert.ok(listedTransfer.received_at)
 })
 
 test('warehouse staff can register a barcode product and look it up without editing catalog items', async () => {
@@ -262,4 +283,41 @@ test('invoices and payments remain scoped to their sale location', async () => {
   assert.equal(invoice.status, 200)
   assert.equal(invoice.body.status, 'paid')
   assert.equal(Number(invoice.body.items[0].unit_price), 5)
+})
+
+test('stocktakes reconcile scanned counts and are scoped by working location', async () => {
+  const product = await request('/api/products', {
+    method: 'POST', body: { name: 'Stocktake test product', sku: 'STOCKTAKE-TEST', category: 'Test', stock: 3, price: 5 },
+  })
+  assert.equal(product.status, 201)
+  const productId = Number(product.body.id)
+  const warehouse = { token: 'warehouse-test', location: 2 }
+  const submitted = await request('/api/stocktakes', {
+    ...warehouse,
+    method: 'POST',
+    body: { items: [{ product_id: productId, counted_quantity: 2 }] },
+  })
+  assert.equal(submitted.status, 201)
+  assert.equal(submitted.body.location_name, 'Test shop')
+  assert.equal(submitted.body.items[0].system_quantity, 0)
+  assert.equal(submitted.body.items[0].counted_quantity, 2)
+  assert.equal(submitted.body.items[0].difference, 2)
+  assert.equal(Number((await db.query('SELECT quantity FROM location_stock WHERE location_id = 2 AND product_id = $1', [productId])).rows[0].quantity), 2)
+  assert.equal((await request('/api/stocktakes', {
+    ...warehouse, method: 'POST', body: { items: [{ product_id: productId, counted_quantity: 2 }, { product_id: productId, counted_quantity: 3 }] },
+  })).status, 400)
+  assert.equal((await request('/api/stocktakes', {
+    token: 'sales-test', location: 2, method: 'POST', body: { items: [{ product_id: productId, counted_quantity: 4 }] },
+  })).status, 403)
+  assert.equal((await request('/api/stocktakes', {
+    ...warehouse, location: 1, method: 'POST', body: { items: [{ product_id: productId, counted_quantity: 4 }] },
+  })).status, 403)
+
+  const history = await request('/api/stocktakes', warehouse)
+  assert.equal(history.status, 200)
+  assert.equal(history.body.length, 1)
+  assert.equal(Number(history.body[0].id), Number(submitted.body.id))
+  assert.equal(history.body[0].items[0].product_name, 'Stocktake test product')
+  const adminHistory = await request('/api/stocktakes')
+  assert.equal(adminHistory.body.length, 1)
 })

@@ -373,7 +373,7 @@ test('employees cannot select another location or edit shared products', async (
   try {
     for (const role of ['warehouse', 'sales']) {
       testActor = { id: 2, role, location_id: 1, central_location_id: 1 }
-      assert.equal((await request('/api/products', {}, 'POST')).status, 403)
+      assert.equal((await request('/api/products', {}, 'POST')).status, role === 'warehouse' ? 400 : 403)
       assert.equal((await request('/api/products', undefined, 'GET', { 'X-ERP-Location': '2' })).status, 403)
     }
     testActor = { id: 1, role: 'manager', central_location_id: 1 }
@@ -423,8 +423,8 @@ test('a transfer uses the employee location as its source and rolls back on insu
   try {
     queries = []
     assert.equal((await request('/api/stock-transfers', transfer)).status, 201)
-    assert.deepEqual(queries.filter((entry) => entry.sql.includes('UPDATE location_stock')).map((entry) => entry.values), [[1, 1, -2], [2, 1, 2]])
-    assert.equal(queries.filter((entry) => entry.sql.includes('INSERT INTO stock_movements')).length, 2)
+    assert.deepEqual(queries.filter((entry) => entry.sql.includes('UPDATE location_stock')).map((entry) => entry.values), [[1, 1, -2]])
+    assert.equal(queries.filter((entry) => entry.sql.includes('INSERT INTO stock_movements')).length, 1)
     assert.equal(queries.at(-1).sql, 'COMMIT')
     stockAvailable = false
     queries = []
