@@ -104,6 +104,22 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         stream?.getTracks().forEach((track) => track.stop())
         return
       }
+      const scanStream = stream ?? await navigator.mediaDevices.getUserMedia(constraints)
+      videoStream = scanStream
+      if (!active) {
+        stopVideoStream(scanStream)
+        return
+      }
+      if (!stream) {
+        await applyCameraZoom(scanStream)
+        video.srcObject = scanStream
+        await video.play()
+      }
+      if (!active) {
+        stopVideoStream(scanStream)
+        return
+      }
+
       const hints = new Map<DecodeHintTypeType, boolean | BarcodeFormatType[]>([
         [DecodeHintType.POSSIBLE_FORMATS, [
           BarcodeFormat.EAN_13,
@@ -119,32 +135,64 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         ]],
         [DecodeHintType.TRY_HARDER, true],
       ])
-      const reader = new BrowserMultiFormatReader(hints, { delayBetweenScanAttempts: 200 })
-      setCameraStatus('Търсене на QR или баркод с резервния скенер...')
-      const callback = (result: { getText: () => string } | undefined, error: Error | undefined, controls: IScannerControls) => {
-        if (result && active) {
+      const reader = new BrowserMultiFormatReader(hints)
+      const canvas = document.createElement('canvas')
+      const context = canvas.getContext('2d', { willReadFrequently: true })
+      if (context === null) throw new Error('Не може да се подготви сканирането на кадъра.')
+      const canvasContext = context
+
+      setCameraStatus('Резервният скенер търси код в центъра на кадъра...')
+      const zxingControls: IScannerControls = {
+        stop: () => {
+          if (scanTimer !== null) window.clearTimeout(scanTimer)
+          stopVideoStream(scanStream)
+        },
+      }
+      cameraControls = zxingControls
+      controlsRef.current = zxingControls
+
+      function scanFrame() {
+        if (!active) return
+        try {
+          if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth && video.videoHeight) {
+            const cropWidth = Math.round(video.videoWidth * 0.85)
+            const cropHeight = Math.round(video.videoHeight * 0.6)
+            const cropX = Math.round((video.videoWidth - cropWidth) / 2)
+            const cropY = Math.round((video.videoHeight - cropHeight) / 2)
+            canvas.width = cropWidth
+            canvas.height = cropHeight
+            canvasContext.drawImage(video, cropX, cropY, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight)
+
+            try {
+              const result = reader.decodeFromCanvas(canvas)
+              const detectedCode = result.getText().trim()
+              if (detectedCode) {
+                active = false
+                zxingControls.stop()
+                setCameraOpen(false)
+                onDetectedRef.current(detectedCode)
+                return
+              }
+            } catch (error) {
+              if (!(error instanceof NotFoundException) &&
+                !(error instanceof FormatException) &&
+                !(error instanceof ChecksumException)) {
+                active = false
+                setCameraError(cameraDecodeErrorMessage(error))
+                zxingControls.stop()
+                return
+              }
+            }
+          }
+          scanTimer = window.setTimeout(scanFrame, 200)
+        } catch (error) {
           active = false
-          controls.stop()
-          if (stream) stopVideoStream(stream)
-          setCameraOpen(false)
-          const detectedCode = result.getText().trim()
-          if (detectedCode) onDetectedRef.current(detectedCode)
-        } else if (error &&
-          !(error instanceof NotFoundException) &&
-          !(error instanceof FormatException) &&
-          !(error instanceof ChecksumException)) {
           setCameraError(cameraDecodeErrorMessage(error))
+          zxingControls.stop()
         }
       }
-      const controls = stream
-        ? await reader.decodeFromVideoElement(video, callback)
-        : await reader.decodeFromConstraints(constraints, video, callback)
-      if (!controls) return
-      if (active) {
-        if (!stream && video.srcObject instanceof MediaStream) await applyCameraZoom(video.srcObject)
-        cameraControls = controls
-        controlsRef.current = controls
-      } else controls.stop()
+
+      scanFrame()
     }
 
     async function startNative(detectorConstructor: NativeBarcodeDetectorConstructor) {
