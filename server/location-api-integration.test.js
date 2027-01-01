@@ -138,6 +138,46 @@ test('location API keeps sales, purchases and transfers in the correct stock', a
   assert.equal(Number(reports.body.top_products[0].units_sold), 3)
 })
 
+test('stock transfer records are printable and scoped to the employee location', async () => {
+  const destination = await request('/api/locations', {
+    method: 'POST', body: { name: 'Receipt test location' },
+  })
+  assert.equal(destination.status, 201)
+  const product = await request('/api/products', {
+    method: 'POST', body: { name: 'Transfer document product', sku: 'TRANSFER-DOC', category: 'Test', stock: 3, price: 5 },
+  })
+  assert.equal(product.status, 201)
+  const productId = Number(product.body.id)
+  const firstTransfer = await request('/api/stock-transfers', {
+    method: 'POST', body: { product_id: productId, destination_id: 2, quantity: 1 },
+  })
+  assert.equal(firstTransfer.status, 201)
+  assert.equal(Number(firstTransfer.body.product_id), productId)
+  assert.equal(Number(firstTransfer.body.source_location_id), 1)
+  assert.equal(Number(firstTransfer.body.destination_location_id), 2)
+  assert.equal(Number(firstTransfer.body.quantity), 1)
+  assert.ok(firstTransfer.body.created_at)
+  const secondTransfer = await request('/api/stock-transfers', {
+    method: 'POST', body: { product_id: productId, destination_id: Number(destination.body.id), quantity: 1 },
+  })
+  assert.equal(secondTransfer.status, 201)
+
+  const allTransfers = await request('/api/stock-transfers')
+  assert.equal(allTransfers.status, 200)
+  const productTransfers = allTransfers.body.filter((transfer) => Number(transfer.product_id) === productId)
+  assert.equal(productTransfers.length, 2)
+  assert.equal(productTransfers[0].product_name, 'Transfer document product')
+  assert.equal(productTransfers[0].sku, 'TRANSFER-DOC')
+  assert.equal(Number(productTransfers[0].quantity), 1)
+  assert.equal(productTransfers[0].source_location_name, 'Централен склад')
+  assert.equal(productTransfers[0].destination_location_name, destination.body.name)
+
+  const warehouseTransfers = await request('/api/stock-transfers', { token: 'warehouse-test', location: 2 })
+  assert.equal(warehouseTransfers.status, 200)
+  assert.equal(warehouseTransfers.body.filter((transfer) => Number(transfer.product_id) === productId).length, 1)
+  assert.equal((await request('/api/stock-transfers', { token: 'sales-test', location: 2 })).status, 403)
+})
+
 test('only an administrator can assign an active location to employees', async () => {
   const created = await request('/api/users', {
     method: 'POST',

@@ -87,5 +87,11 @@ export async function transferLocationStock(client, { actor, productId, sourceId
   const reference = `Трансфер #${transfer.rows[0].id}`
   await recordMovement(client, productId, sourceId, -quantity, 'Изпратен трансфер', reference)
   await recordMovement(client, productId, destinationId, quantity, 'Получен трансфер', reference)
-  return transfer.rows[0]
+  return {
+    ...transfer.rows[0],
+    source_location_id: Number(sourceId),
+    destination_location_id: Number(destinationId),
+    product_id: Number(productId),
+    quantity,
+  }
 }

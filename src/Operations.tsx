@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
-import { Check, Plus, RotateCw, Truck, X } from 'lucide-react'
+import { Check, Plus, Printer, RotateCw, Truck, X } from 'lucide-react'
+import { createPortal } from 'react-dom'
 import ProductImage from './ProductImage'
 import DataTable from './DataTable'
 import { apiFetch as fetch } from './api'
+import logo from './assets/mark-light-logo.png'
 
 type Id = string | number
 type Location = { id: Id; name: string; is_central: boolean }
@@ -13,6 +15,19 @@ type OrderItem = { product_id: Id; product_name: string; sku: string; quantity: 
 type Purchase = { id: Id; number: string; supplier_name: string; status: string; order_date: string; expected_date: string | null; total: number; items: OrderItem[]; location_name: string | null }
 type SalesOrder = { id: Id; number: string; customer_name: string; is_retail: boolean; status: string; order_date: string; shipped_at: string | null; total: number; invoice_id: Id | null; location_name: string | null }
 type Movement = { id: Id; product_name: string; product_id: Id; image_url: string | null; sku: string; quantity_change: number; reason: string; reference: string | null; created_at: string; location_name: string | null }
+type StockTransfer = {
+  id: Id
+  product_id: Id
+  product_name: string
+  sku: string
+  quantity: number
+  source_location_id: Id
+  source_location_name: string
+  destination_location_id: Id
+  destination_location_name: string
+  created_at: string
+}
+type StockTransferResponse = Pick<StockTransfer, 'id' | 'product_id' | 'quantity' | 'source_location_id' | 'destination_location_id' | 'created_at'>
 type FinanceData = {
   summary: { received_this_month: number; receivables: number; purchases_this_month: number; expenses_this_month: number }
   payments: { id: Id; amount: number; payment_date: string; method: string; invoice_number: string | null; order_number: string | null; customer_name: string }[]
@@ -29,6 +44,7 @@ type CustomerMode = 'anonymous' | 'named' | 'registered'
 
 const money = (value: number) => new Intl.NumberFormat('bg-BG', { style: 'currency', currency: 'EUR', maximumFractionDigits: 2 }).format(Number(value) || 0)
 const dateLabel = (value: string | null) => value ? new Intl.DateTimeFormat('bg-BG', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(value)) : '—'
+const transferDateLabel = (value: string) => new Intl.DateTimeFormat('bg-BG', { day: '2-digit', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(new Date(value))
 const labels: Record<string, string> = { pending: 'Очаква', ordered: 'Очаква доставка', received: 'Получена', shipped: 'Изпратена', cancelled: 'Отказана' }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -72,6 +88,8 @@ export default function Operations({
   const [purchases, setPurchases] = useState<Purchase[]>([])
   const [sales, setSales] = useState<SalesOrder[]>([])
   const [movements, setMovements] = useState<Movement[]>([])
+  const [transfers, setTransfers] = useState<StockTransfer[]>([])
+  const [transferReceipt, setTransferReceipt] = useState<StockTransfer | null>(null)
   const [finance, setFinance] = useState<FinanceData | null>(null)
   const [reports, setReports] = useState<ReportData | null>(null)
   const [modal, setModal] = useState(false)
@@ -103,7 +121,14 @@ export default function Operations({
           setSuppliers(supplierRows)
         }
         if (section === 'sales') setSales(await requestJson<SalesOrder[]>('/api/sales-orders'))
-        if (section === 'inventory') setMovements(await requestJson<Movement[]>('/api/stock-movements'))
+        if (section === 'inventory') {
+          const [movementRows, transferRows] = await Promise.all([
+            requestJson<Movement[]>('/api/stock-movements'),
+            requestJson<StockTransfer[]>('/api/stock-transfers'),
+          ])
+          setMovements(movementRows)
+          setTransfers(transferRows)
+        }
         if (section === 'finance') {
           const [financeRows, supplierRows] = await Promise.all([
             requestJson<FinanceData>('/api/finance'),
@@ -201,13 +226,37 @@ export default function Operations({
     setBusy(true)
     setError('')
     try {
-      await requestJson(isLocation ? '/api/locations' : '/api/stock-transfers', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(isLocation
-          ? { name: form.get('name') }
-          : { product_id: Number(form.get('product_id')), destination_id: Number(form.get('destination_id')), quantity: Number(form.get('quantity')) }),
-      })
+      if (isLocation) {
+        await requestJson<Location>('/api/locations', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: form.get('name') }),
+        })
+      } else {
+        const result = await requestJson<StockTransferResponse>('/api/stock-transfers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            product_id: Number(form.get('product_id')),
+            destination_id: Number(form.get('destination_id')),
+            quantity: Number(form.get('quantity')),
+          }),
+        })
+        const productId = String(form.get('product_id'))
+        const destinationId = String(form.get('destination_id'))
+        const product = products.find((item) => String(item.id) === productId)
+        const source = locations.find((location) => String(location.id) === locationId)
+        const destination = locations.find((location) => String(location.id) === destinationId)
+        const transfer = {
+          ...result,
+          product_name: product?.name || `Продукт #${productId}`,
+          sku: product?.sku || '',
+          source_location_name: source?.name || `Обект #${locationId}`,
+          destination_location_name: destination?.name || `Обект #${destinationId}`,
+        }
+        setTransfers((current) => [transfer, ...current.filter((item) => String(item.id) !== String(transfer.id))])
+        setTransferReceipt(transfer)
+      }
       setInventoryModal(null)
       setNotice(isLocation ? 'Обектът е създаден.' : 'Трансферът е записан.')
       setReloadKey((value) => value + 1)
@@ -258,6 +307,7 @@ export default function Operations({
   const visibleSuppliers = suppliers.filter((supplier) => matches(supplier.name, supplier.company_name, supplier.email, supplier.vat_number))
   const visiblePurchases = purchases.filter((order) => matches(order.number, order.supplier_name, order.status))
   const visibleSales = sales.filter((order) => matches(order.number, order.customer_name, order.status))
+  const visibleTransfers = transfers.filter((transfer) => matches(transfer.id.toString(), transfer.product_name, transfer.sku, transfer.source_location_name, transfer.destination_location_name))
   const visibleMovements = movements.filter((movement) => matches(movement.product_name, movement.sku, movement.reason, movement.reference))
   const stockProduct = products.find((product) => String(product.id) === stockProductId)
   const localProducts = products.map((product) => ({
@@ -291,6 +341,8 @@ export default function Operations({
         { label: 'SKU', value: (row) => row.sku },
         { label: 'По обекти', value: (row) => row.locations?.map((location) => `${location.name}: ${location.stock} бр.`).join(' · ') || '—' },
       ]} />
+      <div className="operation-subheading"><h3>Трансфери между обекти</h3></div>
+      <TransferTable transfers={visibleTransfers} onPrint={setTransferReceipt} />
       <div className="operation-subheading"><h3>Складови движения</h3></div>
       <MovementTable movements={visibleMovements} />
     </>}
@@ -315,6 +367,22 @@ export default function Operations({
         </form>
       </section>
     </div>}
+    {transferReceipt && createPortal(<div className="modal-backdrop invoice-dialog" onMouseDown={(event) => { if (event.target === event.currentTarget) setTransferReceipt(null) }}>
+      <section className="modal invoice-detail-modal" role="dialog" aria-modal="true" aria-labelledby="transfer-document-title">
+        <div className="modal-header"><div><span className="modal-kicker">MARK LIGHT ERP</span><h2 id="transfer-document-title">Протокол за трансфер</h2></div><button className="icon-btn" onClick={() => setTransferReceipt(null)} aria-label="Затвори"><X size={18} /></button></div>
+        <div className="invoice-document">
+          <div className="invoice-document-head"><div><img className="invoice-logo" src={logo} alt="MARK LIGHT Lighting Trade" /><p>Вътрешен складов документ</p></div><div><h2>ПРОТОКОЛ ЗА ТРАНСФЕР</h2><strong>№ {transferReceipt.id}</strong><p>Дата: {transferDateLabel(transferReceipt.created_at)}</p></div></div>
+          <div className="transfer-meta">
+            <div><span>Изпращащ обект</span><strong>{transferReceipt.source_location_name}</strong></div>
+            <div><span>Получаващ обект</span><strong>{transferReceipt.destination_location_name}</strong></div>
+          </div>
+          <div className="table-scroll invoice-document-table"><table><thead><tr><th>№</th><th>ПРОДУКТ</th><th>SKU</th><th>КОЛИЧЕСТВО</th></tr></thead><tbody><tr><td>1</td><td>{transferReceipt.product_name}</td><td>{transferReceipt.sku || '—'}</td><td>{transferReceipt.quantity} бр.</td></tr></tbody></table></div>
+          <div className="transfer-signatures"><div><span>Предал</span></div><div><span>Приел</span></div></div>
+          <p className="invoice-disclaimer">Документът удостоверява вътрешно преместване на стока. Не е данъчна фактура или касов бон.</p>
+        </div>
+        <div className="modal-actions"><button className="button button-outline" onClick={() => setTransferReceipt(null)}>Затвори</button><button className="button button-primary" onClick={() => window.print()}><Printer size={16} /> Печат</button></div>
+      </section>
+    </div>, document.body)}
     {retailToComplete && <div className="modal-backdrop">
       <section className="modal" role="dialog" aria-modal="true" aria-labelledby="retail-payment-title">
         <div className="modal-header"><div><span className="modal-kicker">{retailToComplete.number}</span><h2 id="retail-payment-title">Завършване на продажба</h2></div><button className="icon-btn" onClick={() => setRetailToComplete(null)} disabled={busy} aria-label="Затвори"><X size={18} /></button></div>
@@ -421,6 +489,17 @@ function MovementTable({ movements }: { movements: Movement[] }) {
     { label: 'Промяна', value: (row) => row.quantity_change, render: (row) => <span className={row.quantity_change > 0 ? 'stock-in' : 'stock-out'}>{row.quantity_change > 0 ? '+' : ''}{row.quantity_change} бр.</span> },
     { label: 'Основание', value: (row) => row.reason }, { label: 'Референция', value: (row) => row.reference },
   ]} />
+}
+
+function TransferTable({ transfers, onPrint }: { transfers: StockTransfer[]; onPrint: (transfer: StockTransfer) => void }) {
+  return <DataTable title="Трансфери" rows={transfers} rowKey={(row) => row.id} empty="Няма извършени трансфери." columns={[
+    { label: 'Документ', value: (row) => `Трансфер № ${row.id}` },
+    { label: 'Дата', value: (row) => transferDateLabel(row.created_at), sortValue: (row) => row.created_at },
+    { label: 'От', value: (row) => row.source_location_name },
+    { label: 'Към', value: (row) => row.destination_location_name },
+    { label: 'Продукт', value: (row) => row.product_name },
+    { label: 'Количество', value: (row) => `${row.quantity} бр.` },
+  ]} actions={(row) => <button className="button button-outline small-button" onClick={() => onPrint(row)} aria-label={`Печат на трансфер № ${row.id}`}><Printer size={14} /> Печат</button>} />
 }
 
 function FinanceView({ finance, search }: { finance: FinanceData; search: string }) {

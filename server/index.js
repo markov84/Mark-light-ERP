@@ -462,6 +462,27 @@ app.post('/api/stock-transfers', async (request, response) => {
   }
 })
 
+app.get('/api/stock-transfers', async (request, response) => {
+  try {
+    const result = await pool.query(
+      `SELECT t.id, t.product_id, p.name AS product_name, p.sku, t.quantity,
+              t.source_location_id, source.name AS source_location_name,
+              t.destination_location_id, destination.name AS destination_location_name,
+              t.created_at::text
+       FROM stock_transfers t
+       JOIN products p ON p.id = t.product_id
+       JOIN locations source ON source.id = t.source_location_id
+       JOIN locations destination ON destination.id = t.destination_location_id
+       WHERE $1::bigint IS NULL OR t.source_location_id = $1 OR t.destination_location_id = $1
+       ORDER BY t.created_at DESC, t.id DESC`,
+      [request.locationScope],
+    )
+    return response.json(result.rows)
+  } catch (error) {
+    return databaseError(response, error, 'Трансферите не могат да бъдат заредени.')
+  }
+})
+
 app.get('/api/users', async (_request, response) => {
   try {
     const result = await pool.query(
