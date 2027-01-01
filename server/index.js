@@ -1227,7 +1227,11 @@ app.get('/api/purchases', async (request, response) => {
 app.post('/api/purchases', async (request, response) => {
   const { supplier_id, expected_date, notes, items, documents } = request.body ?? {}
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
-  if (!validId(supplier_id) || !validDate(expected_date) || !validOrderItems(items, 'unit_cost')) {
+  if (!validId(supplier_id) || !validDate(expected_date) || !validOrderItems(items, 'unit_cost') ||
+      items.some((item) => item.quantity > 1000000 || item.unit_cost > 9999999999.99 ||
+        Math.abs(item.unit_cost * 100 - Math.round(item.unit_cost * 100)) > 0.000001 ||
+        Math.round(item.unit_cost * 100) > Math.floor(999999999999 / item.quantity)) ||
+      items.reduce((totalCents, item) => totalCents + Math.round(item.unit_cost * 100) * item.quantity, 0) > 999999999999) {
     return response.status(400).json({ error: 'Изберете доставчик и добавете поне един продукт с валидно количество и цена.' })
   }
   const uploadedDocuments = []

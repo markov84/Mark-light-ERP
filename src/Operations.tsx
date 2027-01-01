@@ -669,6 +669,19 @@ export default function Operations({
   async function submitScannedProduct(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
+    const quantity = Number(form.get('purchase_quantity'))
+    const rawUnitCost = String(form.get('purchase_unit_cost') ?? '').trim()
+    const unitCost = Number(rawUnitCost)
+    if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1000000) {
+      setScannedProductError('Въведете цяло количество от 1 до 1 000 000 броя.')
+      return
+    }
+    if (!rawUnitCost || !Number.isFinite(unitCost) || unitCost < 0 || unitCost > 9999999999.99 ||
+        Math.round(unitCost * 100) > Math.floor(999999999999 / quantity) ||
+        Math.abs(unitCost * 100 - Math.round(unitCost * 100)) > 0.000001) {
+      setScannedProductError('Въведете цена с до 2 знака след запетаята и обща стойност до 9 999 999 999,99 EUR.')
+      return
+    }
     let submission: ReturnType<typeof readProductForm>
     try {
       submission = readProductForm(form, imageMaxMb)
@@ -687,14 +700,11 @@ export default function Operations({
       })
       cacheScannedProduct(product)
       setLines((current) => {
-        const existing = current.find((line) => line.product_id === String(product.id))
-        return existing
-          ? current.map((line) => line.product_id === String(product.id) ? { ...line, quantity: line.quantity + 1 } : line)
-          : [...current, { product_id: String(product.id), quantity: 1, unit_price: 0 }]
+        return [...current, { product_id: String(product.id), quantity, unit_price: unitCost }]
       })
       setScannedProductModal(false)
       setPendingProductCode('')
-      setScanFeedback({ message: `${product.name} е записан и добавен към доставката.`, error: false })
+      setScanFeedback({ message: `${product.name} е записан с ${quantity} бр. и добавен към доставката.`, error: false })
       onChanged()
     } catch (submitError) {
       setScannedProductError(submitError instanceof Error ? submitError.message : 'Новият продукт не беше записан.')
@@ -881,7 +891,7 @@ export default function Operations({
                 <small className="image-help">Изберете няколко страници от галерията или снимайте по една. Снимките се компресират автоматично; общият размер може да е до 3 MB.</small>
               </div>
               <Input label="Очаквана дата на доставка" name="expected_date" type="date" />
-              <div className="invoice-note">Автоматично се попълва продажната цена от каталога. Проверете и при нужда въведете цената от документа на доставчика.</div>
+              <div className="invoice-note">Въведете цената на придобиване от документа на доставчика. Продажната цена в каталога е отделна и не се използва за тази доставка.</div>
               <OrderLines products={localProducts} lines={lines} setLines={setLines} maxRows={maxOrderRows} priceLabel="Цена на придобиване (EUR)" onScan={(code) => void scanOrderProduct(code)} onCreateProduct={canRegisterProducts ? openPurchaseProductForm : undefined} isPurchase scanBusy={productScanBusy} scanFeedback={scanFeedback} />
               <Input label="Бележки" name="notes" />
             </>}
@@ -941,10 +951,14 @@ export default function Operations({
         <form onSubmit={(event) => void submitScannedProduct(event)}>
           <div className="modal-fields">
             <ProductFormFields product={null} imageMaxMb={imageMaxMb} locations={locations} stockLocationId={locationId} forceZeroInitialStock initialBarcode={pendingProductCode} />
-            <div className="invoice-note">SKU се генерира автоматично. Началната наличност е 0; въведете цената на придобиване в реда на доставката.</div>
+            <div className="field-row">
+              <Input label="Количество в тази доставка (бр.)" name="purchase_quantity" type="number" min="1" max="1000000" step="1" defaultValue="1" required />
+              <Input label="Цена на придобиване за брой (EUR)" name="purchase_unit_cost" type="number" min="0" max="9999999999.99" step="0.01" placeholder="Цена от документа" required />
+            </div>
+            <div className="invoice-note">SKU се генерира автоматично. Въведеното количество влиза в реда на доставката; наличността се увеличава едва след „Приеми доставка“.</div>
             {scannedProductError && <div className="notice notice-error" role="alert">{scannedProductError}</div>}
           </div>
-          <div className="modal-actions"><button type="button" className="button button-outline" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode('') }}>Отказ</button><button type="submit" className="button button-primary" disabled={scannedProductBusy}>{scannedProductBusy ? 'Запазване…' : 'Запиши и добави'}</button></div>
+          <div className="modal-actions"><button type="button" className="button button-outline" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode('') }}>Отказ</button><button type="submit" className="button button-primary" disabled={scannedProductBusy}>{scannedProductBusy ? 'Запазване…' : 'Запиши продукт и количество'}</button></div>
         </form>
       </section>
     </div>}
@@ -1139,9 +1153,9 @@ function OrderLines({ products, lines, setLines, maxRows, priceLabel, onScan, on
     {lines.map((line, index) => <div className="order-line" key={`${line.product_id}-${index}`}>
       <div className="order-line-product"><ProductImage className="product-thumb order-product-image" imageUrl={products.find((product) => String(product.id) === line.product_id)?.image_url} alt="Избран продукт" /><OrderLineProductPicker products={products} selectedId={line.product_id} onChange={(productId) => {
         const selected = products.find((product) => String(product.id) === productId)
-        setLines(lines.map((item, row) => row === index ? { ...item, product_id: productId, unit_price: Number(selected?.price ?? 0) } : item))
+        setLines(lines.map((item, row) => row === index ? { ...item, product_id: productId, unit_price: isPurchase ? 0 : Number(selected?.price ?? 0) } : item))
       }} /></div>
-      <label className="form-field"><span>Брой</span><input type="number" min="1" step="1" required value={line.quantity} onChange={(event) => setLines(lines.map((item, row) => row === index ? { ...item, quantity: Number(event.target.value) } : item))} /></label>
+      <label className="form-field"><span>{isPurchase ? 'Количество от документа (бр.)' : 'Брой'}</span><input type="number" min="1" max="1000000" step="1" required value={line.quantity} onChange={(event) => setLines(lines.map((item, row) => row === index ? { ...item, quantity: Number(event.target.value) } : item))} /></label>
       <label className="form-field"><span>{priceLabel}</span><input type="number" min="0" step="0.01" required value={line.unit_price} onChange={(event) => setLines(lines.map((item, row) => row === index ? { ...item, unit_price: Number(event.target.value) } : item))} /></label>
       <button type="button" className="remove-line" aria-label="Премахни ред" disabled={lines.length === 1} onClick={() => setLines(lines.filter((_, row) => row !== index))}><X size={14} /></button>
     </div>)}

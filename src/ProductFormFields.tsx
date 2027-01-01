@@ -67,7 +67,7 @@ export default function ProductFormFields({
           : canEnterInitialStock
             ? <Field label="Начална наличност" name="stock" type="number" min="0" step="1" placeholder="0" required />
             : <div className="stock-readonly"><span>Начална наличност</span><strong>0 бр.</strong><small>Добавете количество при приемане на доставка.</small><input type="hidden" name="stock" value="0" /></div>}
-        <Field label="Цена (EUR)" name="price" type="number" min="0" step="0.01" placeholder="0.00" defaultValue={product?.price ?? ''} required /></div>
+        <Field label="Продажна цена (EUR)" name="price" type="number" min="0" step="0.01" placeholder="0.00" defaultValue={product?.price ?? ''} required /></div>
       <Field label="Праг за ниска наличност (бр.)" name="low_stock_threshold" type="number" min="0" max="2147483647" step="1" defaultValue={product?.low_stock_threshold ?? 5} required />
       <small className="auth-help">Предупреждение при наличност, равна на или по-малка от този праг.</small>
       <Field label="Баркод" name="barcode" placeholder="EAN / UPC" defaultValue={product?.barcode || initialBarcode} readOnly={Boolean(initialBarcode)} />

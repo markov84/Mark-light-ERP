@@ -271,6 +271,25 @@ test('purchase numbering preserves sequence values beyond five digits', async ()
   assert.equal(queries.at(-1).sql, 'COMMIT')
 })
 
+test('purchases reject quantities and costs outside the supported database precision', async () => {
+  const invalidItems = [
+    [{ product_id: 1, quantity: 1000001, unit_cost: 12.5 }],
+    [{ product_id: 1, quantity: 1, unit_cost: 10000000000 }],
+    [{ product_id: 1, quantity: 1, unit_cost: 1.001 }],
+    [{ product_id: 1, quantity: 2, unit_cost: 5000000000 }],
+    [
+      { product_id: 1, quantity: 1, unit_cost: 6000000000 },
+      { product_id: 2, quantity: 1, unit_cost: 6000000000 },
+    ],
+  ]
+  for (const items of invalidItems) {
+    queries = []
+    const result = await request('/api/purchases', { supplier_id: 1, items })
+    assert.equal(result.status, 400)
+    assert.equal(queries.length, 0)
+  }
+})
+
 test('sales support registered, named and anonymous customers without creating customer profiles', async () => {
   const items = [{ product_id: 1, quantity: 2, unit_price: 12.5 }]
   for (const [body, expectedName, isRetail] of [
