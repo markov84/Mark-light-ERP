@@ -1,0 +1,27 @@
+{
+  "id": "/",
+  "name": "MARK LIGHT — ERP система",
+  "short_name": "MARK LIGHT",
+  "description": "MARK LIGHT LTD — интелигентна ERP система за управление на бизнеса.",
+  "lang": "bg",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#f7f8fb",
+  "theme_color": "#f7f8fb",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
