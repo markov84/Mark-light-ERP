@@ -9,7 +9,7 @@ import logo from './assets/mark-light-logo.png'
 
 type Id = string | number
 type Location = { id: Id; name: string; is_central: boolean }
-type Product = { id: Id; name: string; sku: string; barcode?: string | null; stock: number; price: number; image_url?: string | null; locations?: { id: Id; name: string; stock: number }[] }
+type Product = { id: Id; name: string; sku: string; category?: string; barcode?: string | null; stock: number; price: number; image_url?: string | null; locations?: { id: Id; name: string; stock: number }[] }
 type Customer = { id: Id; name: string; company: string }
 type Supplier = { id: Id; name: string; company_name: string | null; email: string | null; phone: string | null; vat_number: string | null; address: string | null }
 type OrderItem = { product_id: Id; product_name: string; sku: string; quantity: number; unit_cost?: number; unit_price?: number; line_total: number }
@@ -940,6 +940,31 @@ function Metric({ label, value }: { label: string; value: string }) {
   return <div className="operation-metric"><span>{label}</span><strong>{value}</strong></div>
 }
 
+function OrderLineProductPicker({ products, selectedId, onChange }: {
+  products: Product[]
+  selectedId: string
+  onChange: (productId: string) => void
+}) {
+  const [query, setQuery] = useState('')
+  const term = query.trim().toLocaleLowerCase('bg-BG')
+  const filteredProducts = products.filter((product) =>
+    [product.name, product.category, product.sku, product.barcode]
+      .some((value) => value?.toLocaleLowerCase('bg-BG').includes(term)),
+  )
+  const selectedProduct = products.find((product) => String(product.id) === selectedId)
+  const options = selectedProduct && !filteredProducts.includes(selectedProduct)
+    ? [selectedProduct, ...filteredProducts]
+    : filteredProducts
+
+  return <div className="order-line-product-fields">
+    <label className="form-field"><span>Търси по име, категория или код</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Име, категория, SKU, баркод…" /></label>
+    <label className="form-field"><span>Продукт</span><select required value={selectedId} onChange={(event) => onChange(event.target.value)}>
+      {options.map((product) => <option key={product.id} value={product.id}>{product.name}{product.category ? ` · ${product.category}` : ''} · ${product.barcode || product.sku} · ${product.stock} бр.</option>)}
+    </select></label>
+    {term && !filteredProducts.length && <span className="order-product-empty">Няма продукти, съвпадащи с „{query.trim()}“.</span>}
+  </div>
+}
+
 function OrderLines({ products, lines, setLines, priceLabel, onScan, scanBusy, scanFeedback }: {
   products: Product[]
   lines: LineDraft[]
@@ -954,10 +979,10 @@ function OrderLines({ products, lines, setLines, priceLabel, onScan, scanBusy, s
     <ProductCodeScanner label="Сканирай баркод или QR (или използвай скенер)" disabled={scanBusy} autoFocus onDetected={onScan} />
     {scanFeedback && <div className={`notice ${scanFeedback.error ? 'notice-error' : ''}`} role={scanFeedback.error ? 'alert' : 'status'}>{scanFeedback.message}</div>}
     {lines.map((line, index) => <div className="order-line" key={index}>
-      <div className="order-line-product"><ProductImage className="product-thumb order-product-image" imageUrl={products.find((product) => String(product.id) === line.product_id)?.image_url} alt="Избран продукт" /><label className="form-field"><span>Продукт</span><select required value={line.product_id} onChange={(event) => {
-        const selected = products.find((product) => String(product.id) === event.target.value)
-        setLines(lines.map((item, row) => row === index ? { ...item, product_id: event.target.value, unit_price: Number(selected?.price ?? 0) } : item))
-      }}>{products.map((product) => <option key={product.id} value={product.id}>{product.name} · {product.barcode || product.sku} · {product.stock} бр.</option>)}</select></label></div>
+      <div className="order-line-product"><ProductImage className="product-thumb order-product-image" imageUrl={products.find((product) => String(product.id) === line.product_id)?.image_url} alt="Избран продукт" /><OrderLineProductPicker products={products} selectedId={line.product_id} onChange={(productId) => {
+        const selected = products.find((product) => String(product.id) === productId)
+        setLines(lines.map((item, row) => row === index ? { ...item, product_id: productId, unit_price: Number(selected?.price ?? 0) } : item))
+      }} /></div>
       <label className="form-field"><span>Брой</span><input type="number" min="1" step="1" required value={line.quantity} onChange={(event) => setLines(lines.map((item, row) => row === index ? { ...item, quantity: Number(event.target.value) } : item))} /></label>
       <label className="form-field"><span>{priceLabel}</span><input type="number" min="0" step="0.01" required value={line.unit_price} onChange={(event) => setLines(lines.map((item, row) => row === index ? { ...item, unit_price: Number(event.target.value) } : item))} /></label>
       <button type="button" className="remove-line" aria-label="Премахни ред" disabled={lines.length === 1} onClick={() => setLines(lines.filter((_, row) => row !== index))}><X size={14} /></button>

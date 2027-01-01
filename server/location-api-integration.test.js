@@ -137,6 +137,7 @@ test('location API keeps sales, purchases and transfers in the correct stock', a
   })
   assert.equal(purchase.status, 201)
   assert.equal((await request(`/api/purchases/${purchase.body.id}/receive`, { ...warehouse, method: 'POST', body: {} })).status, 200)
+  assert.equal((await request(`/api/purchases/${purchase.body.id}/receive`, { ...warehouse, method: 'POST', body: {} })).status, 409)
   let stock = await db.query('SELECT location_id::int, quantity FROM location_stock ORDER BY location_id')
   assert.deepEqual(stock.rows, [{ location_id: 1, quantity: 6 }, { location_id: 2, quantity: 3 }])
 
