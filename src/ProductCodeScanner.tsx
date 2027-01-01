@@ -166,9 +166,14 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
             const cropHeight = Math.round(video.videoHeight * 0.6)
             const cropX = Math.round((video.videoWidth - cropWidth) / 2)
             const cropY = Math.round((video.videoHeight - cropHeight) / 2)
-            canvas.width = cropWidth
-            canvas.height = cropHeight
-            canvasContext.drawImage(video, cropX, cropY, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight)
+            const scale = Math.min(2, 1920 / cropWidth, 1200 / cropHeight)
+            const outputWidth = Math.round(cropWidth * scale)
+            const outputHeight = Math.round(cropHeight * scale)
+            canvas.width = outputWidth
+            canvas.height = outputHeight
+            canvasContext.imageSmoothingEnabled = true
+            canvasContext.imageSmoothingQuality = 'high'
+            canvasContext.drawImage(video, cropX, cropY, cropWidth, cropHeight, 0, 0, outputWidth, outputHeight)
 
             let result
             try {
