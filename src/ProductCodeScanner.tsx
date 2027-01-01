@@ -62,6 +62,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
     let cameraControls: IScannerControls | null = null
     let videoStream: MediaStream | null = null
     let scanTimer: number | null = null
+    let photoTimer: number | null = null
     let fallbackTimer: number | null = null
     const videoRefElement = videoRef.current
     const constraints: MediaStreamConstraints = {
@@ -146,17 +147,54 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
       const context = canvas.getContext('2d', { willReadFrequently: true })
       if (context === null) throw new Error('Не може да се подготви сканирането на кадъра.')
       const canvasContext = context
+      const videoTrack = scanStream.getVideoTracks()[0]
+      let photoCapture = videoTrack && typeof ImageCapture !== 'undefined' ? new ImageCapture(videoTrack) : null
 
-      setCameraStatus('Резервният скенер търси QR код и баркод в центъра на кадъра...')
+      setCameraStatus(photoCapture
+        ? 'Резервният скенер търси QR в центъра и проверява снимка с висока резолюция...'
+        : 'Резервният скенер търси QR код и баркод в центъра на кадъра...')
       const zxingControls: IScannerControls = {
         stop: () => {
           if (scanTimer !== null) window.clearTimeout(scanTimer)
+          if (photoTimer !== null) window.clearTimeout(photoTimer)
           stopVideoStream(scanStream)
         },
       }
       cameraControls = zxingControls
       controlsRef.current = zxingControls
       let scanAttempt = 0
+      let photoCaptureInProgress = false
+
+      function decodeCanvasFrame(source: HTMLCanvasElement) {
+        let result
+        try {
+          result = qrReader.decodeFromCanvas(source)
+        } catch (error) {
+          if (!(error instanceof NotFoundException) &&
+            !(error instanceof FormatException) &&
+            !(error instanceof ChecksumException)) throw error
+        }
+        scanAttempt += 1
+        if (!result && scanAttempt % 3 === 0) {
+          try {
+            result = reader.decodeFromCanvas(source)
+          } catch (error) {
+            if (!(error instanceof NotFoundException) &&
+              !(error instanceof FormatException) &&
+              !(error instanceof ChecksumException)) throw error
+          }
+        }
+        return result?.getText().trim() || ''
+      }
+
+      function handleDetectedCode(detectedCode: string) {
+        if (!detectedCode || !active) return false
+        active = false
+        zxingControls.stop()
+        setCameraOpen(false)
+        onDetectedRef.current(detectedCode)
+        return true
+      }
 
       function scanFrame() {
         if (!active) return
@@ -174,33 +212,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
             canvasContext.imageSmoothingEnabled = true
             canvasContext.imageSmoothingQuality = 'high'
             canvasContext.drawImage(video, cropX, cropY, cropWidth, cropHeight, 0, 0, outputWidth, outputHeight)
-
-            let result
-            try {
-              result = qrReader.decodeFromCanvas(canvas)
-            } catch (error) {
-              if (!(error instanceof NotFoundException) &&
-                !(error instanceof FormatException) &&
-                !(error instanceof ChecksumException)) throw error
-            }
-            scanAttempt += 1
-            if (!result && scanAttempt % 3 === 0) {
-              try {
-                result = reader.decodeFromCanvas(canvas)
-              } catch (error) {
-                if (!(error instanceof NotFoundException) &&
-                  !(error instanceof FormatException) &&
-                  !(error instanceof ChecksumException)) throw error
-              }
-            }
-            const detectedCode = result?.getText().trim()
-            if (detectedCode) {
-              active = false
-              zxingControls.stop()
-              setCameraOpen(false)
-              onDetectedRef.current(detectedCode)
-              return
-            }
+            if (handleDetectedCode(decodeCanvasFrame(canvas))) return
           }
           scanTimer = window.setTimeout(scanFrame, 200)
         } catch (error) {
@@ -210,7 +222,39 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
         }
       }
 
+      async function scanPhoto() {
+        if (!active || !photoCapture || photoCaptureInProgress) return
+        photoCaptureInProgress = true
+        const capture = photoCapture
+        try {
+          const bitmap = await createImageBitmap(await capture.takePhoto())
+          try {
+            const cropWidth = Math.round(bitmap.width * 0.85)
+            const cropHeight = Math.round(bitmap.height * 0.6)
+            const cropX = Math.round((bitmap.width - cropWidth) / 2)
+            const cropY = Math.round((bitmap.height - cropHeight) / 2)
+            const scale = Math.min(2, 1920 / cropWidth, 1200 / cropHeight)
+            const outputWidth = Math.round(cropWidth * scale)
+            const outputHeight = Math.round(cropHeight * scale)
+            canvas.width = outputWidth
+            canvas.height = outputHeight
+            canvasContext.drawImage(bitmap, cropX, cropY, cropWidth, cropHeight, 0, 0, outputWidth, outputHeight)
+            handleDetectedCode(decodeCanvasFrame(canvas))
+          } finally {
+            bitmap.close()
+          }
+        } catch (error) {
+          console.warn('High-resolution camera capture is unavailable; continuing video scanning.', error)
+          photoCapture = null
+          if (active) setCameraStatus('Снимката с висока резолюция не е налична; продължава видео сканирането...')
+        } finally {
+          photoCaptureInProgress = false
+          if (active && photoCapture) photoTimer = window.setTimeout(() => void scanPhoto(), 1500)
+        }
+      }
+
       scanFrame()
+      if (photoCapture) void scanPhoto()
     }
 
     async function startNative(detectorConstructor: NativeBarcodeDetectorConstructor) {
@@ -310,6 +354,7 @@ export default function ProductCodeScanner({ label, onDetected, disabled = false
     return () => {
       active = false
       if (scanTimer !== null) window.clearTimeout(scanTimer)
+      if (photoTimer !== null) window.clearTimeout(photoTimer)
       if (fallbackTimer !== null) window.clearTimeout(fallbackTimer)
       cameraControls?.stop()
       controlsRef.current?.stop()
