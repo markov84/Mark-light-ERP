@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Check, FileText, Pencil, Plus, Printer, RotateCw, Trash2, Truck, X } from 'lucide-react'
+import { Camera, Check, FileText, Pencil, Plus, Printer, RotateCw, Trash2, Truck, X } from 'lucide-react'
 import { createPortal } from 'react-dom'
 import ProductImage from './ProductImage'
 import ProductCodeScanner from './ProductCodeScanner'
@@ -66,29 +66,56 @@ function blobAsDataUrl(blob: Blob) {
 }
 
 async function preparePurchasePhoto(file: File): Promise<PurchaseDocumentUpload> {
-  let bitmap: ImageBitmap
+  let bitmap: ImageBitmap | null = null
+  let image: HTMLImageElement | null = null
+  let imageUrl = ''
   try {
-    bitmap = await createImageBitmap(file)
-  } catch {
-    throw new Error(`Снимката „${file.name}“ не може да бъде отворена.`)
+    if (typeof createImageBitmap === 'function') {
+      try {
+        bitmap = await createImageBitmap(file)
+      } catch {
+        bitmap = null
+      }
+    }
+    if (!bitmap) {
+      imageUrl = URL.createObjectURL(file)
+      image = new Image()
+      try {
+        await new Promise<void>((resolve, reject) => {
+          image!.onload = () => resolve()
+          image!.onerror = () => reject(new Error('decode'))
+          image!.src = imageUrl
+        })
+      } catch {
+        throw new Error(`Снимката „${file.name}“ не може да се отвори. Изберете JPEG, PNG или WebP.`)
+      }
+    }
+
+    const width = bitmap?.width ?? image?.naturalWidth ?? 0
+    const height = bitmap?.height ?? image?.naturalHeight ?? 0
+    if (!width || !height) throw new Error(`Размерът на снимката „${file.name}“ не може да бъде прочетен.`)
+    const maxDimension = 2200
+    const scale = Math.min(1, maxDimension / Math.max(width, height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(width * scale)
+    canvas.height = Math.round(height * scale)
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('Снимката не може да бъде обработена.')
+    context.drawImage(bitmap || image!, 0, 0, canvas.width, canvas.height)
+
+    let blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.84))
+    for (const quality of [0.76, 0.68, 0.6]) {
+      if (!blob || blob.size <= 2 * 1024 * 1024) break
+      blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality))
+    }
+    if (!blob) throw new Error(`Снимката „${file.name}“ не може да бъде обработена.`)
+    if (blob.size > 2 * 1024 * 1024) throw new Error(`Снимката „${file.name}“ остава над 2 MB след компресиране.`)
+    const baseName = file.name.replace(/\.[^.]+$/, '').slice(0, 220) || 'dostavka'
+    return { file_name: `${baseName}.jpg`, data_url: await blobAsDataUrl(blob), size: blob.size }
+  } finally {
+    bitmap?.close()
+    if (imageUrl) URL.revokeObjectURL(imageUrl)
   }
-  const maxDimension = 2200
-  const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height))
-  const canvas = document.createElement('canvas')
-  canvas.width = Math.round(bitmap.width * scale)
-  canvas.height = Math.round(bitmap.height * scale)
-  const context = canvas.getContext('2d')
-  if (!context) {
-    bitmap.close()
-    throw new Error('Снимката не може да бъде обработена.')
-  }
-  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-  bitmap.close()
-  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.84))
-  if (!blob) throw new Error(`Снимката „${file.name}“ не може да бъде обработена.`)
-  if (blob.size > 2 * 1024 * 1024) throw new Error(`Компресираната снимка „${file.name}“ е над 2 MB.`)
-  const baseName = file.name.replace(/\.[^.]+$/, '').slice(0, 220) || 'dostavka'
-  return { file_name: `${baseName}.jpg`, data_url: await blobAsDataUrl(blob), size: blob.size }
 }
 
 const money = (value: number) => new Intl.NumberFormat('bg-BG', { style: 'currency', currency: 'EUR', maximumFractionDigits: 2 }).format(Number(value) || 0)
@@ -237,7 +264,7 @@ export default function Operations({
     const selected = Array.from(input.files || [])
     input.value = ''
     if (!selected.length) return
-    if (selected.some((file) => !file.type.startsWith('image/'))) {
+    if (selected.some((file) => !file.type.startsWith('image/') && !/\.(?:avif|bmp|gif|heic|heif|jpe?g|png|tiff?|webp)$/i.test(file.name))) {
       setError('Изберете само файлове със снимки.')
       return
     }
@@ -624,11 +651,23 @@ export default function Operations({
     }
   }
 
+  function openPurchaseProductForm() {
+    if (!canRegisterProducts) return
+    if (lines.length >= maxOrderRows) {
+      setScanFeedback({ message: `В един документ могат да има най-много ${maxOrderRows} реда.`, error: true })
+      return
+    }
+    setPendingProductCode('')
+    setScannedProductError('')
+    setScannedProductModal(true)
+  }
+
   async function submitScannedProduct(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     const name = String(form.get('name') || '').trim()
     const category = String(form.get('category') || '').trim()
+    const barcode = String(form.get('barcode') || '').trim()
     const price = Number(form.get('price'))
     if (!name || !category || !Number.isFinite(price) || price < 0) {
       setScannedProductError('Въведете име, категория и валидна продажна цена.')
@@ -640,7 +679,7 @@ export default function Operations({
       const product = await requestJson<Product>('/api/products', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, category, price, barcode: pendingProductCode, sku: '', stock: 0, low_stock_threshold: 5 }),
+        body: JSON.stringify({ name, category, price, barcode, sku: '', stock: 0, low_stock_threshold: 5 }),
       })
       cacheScannedProduct(product)
       setLines((current) => {
@@ -824,19 +863,22 @@ export default function Operations({
               <Select label="Доставчик" name="supplier_id" required options={suppliers.map((supplier): [string, string] => [String(supplier.id), supplierLabel(supplier)])} />
               {!suppliers.length && <span className="form-hint">Добавете доставчик, преди да създадете доставка.</span>}
               <div className="purchase-document-picker">
-                <div className="purchase-document-picker-heading"><strong>Снимки на документа</strong><span>Може да добавите до 20 страници.</span></div>
-                <label className="button button-outline file-picker"><Plus size={15} /> Добави снимки<input type="file" accept="image/*" multiple onChange={addPurchaseFiles} /></label>
+                <div className="purchase-document-picker-heading"><strong>Снимки на документа</strong><span>{purchaseFiles.length} / 20 страници избрани</span></div>
+                <div className="purchase-document-actions">
+                  <label className="button button-outline file-picker"><Plus size={15} /> Избери от галерия<input type="file" accept="image/*" multiple onChange={addPurchaseFiles} /></label>
+                  <label className="button button-outline file-picker"><Camera size={15} /> Снимай страница<input type="file" accept="image/*" capture="environment" onChange={addPurchaseFiles} /></label>
+                </div>
                 {purchaseFiles.length > 0 && <ul className="purchase-file-list">
                   {purchaseFiles.map((file, index) => <li key={`${file.name}-${file.size}-${file.lastModified}`}>
                     <span>Страница {index + 1}: {file.name}</span>
                     <button className="icon-btn" type="button" onClick={() => setPurchaseFiles((current) => current.filter((_, fileIndex) => fileIndex !== index))} aria-label={`Премахни ${file.name}`}><X size={14} /></button>
                   </li>)}
                 </ul>}
-                <small className="image-help">Снимките се намаляват автоматично; общият им размер може да е до 3 MB.</small>
+                <small className="image-help">Изберете няколко страници от галерията или снимайте по една. Снимките се компресират автоматично; общият размер може да е до 3 MB.</small>
               </div>
               <Input label="Очаквана дата на доставка" name="expected_date" type="date" />
               <div className="invoice-note">Автоматично се попълва продажната цена от каталога. Проверете и при нужда въведете цената от документа на доставчика.</div>
-              <OrderLines products={localProducts} lines={lines} setLines={setLines} maxRows={maxOrderRows} priceLabel="Цена на придобиване (EUR)" onScan={(code) => void scanOrderProduct(code)} scanBusy={productScanBusy} scanFeedback={scanFeedback} />
+              <OrderLines products={localProducts} lines={lines} setLines={setLines} maxRows={maxOrderRows} priceLabel="Цена на придобиване (EUR)" onScan={(code) => void scanOrderProduct(code)} onCreateProduct={canRegisterProducts ? openPurchaseProductForm : undefined} isPurchase scanBusy={productScanBusy} scanFeedback={scanFeedback} />
               <Input label="Бележки" name="notes" />
             </>}
             {section === 'sales' && <>
@@ -891,14 +933,14 @@ export default function Operations({
     </div>}
     {scannedProductModal && <div className="modal-backdrop">
       <section className="modal" role="dialog" aria-modal="true" aria-labelledby="scanned-product-title">
-        <div className="modal-header"><div><span className="modal-kicker">НОВ ПРОДУКТ</span><h2 id="scanned-product-title">Регистрация от сканиран код</h2></div><button className="icon-btn" type="button" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode('') }} aria-label="Затвори"><X size={18} /></button></div>
+        <div className="modal-header"><div><span className="modal-kicker">НОВ ПРОДУКТ</span><h2 id="scanned-product-title">Добавяне на продукт към доставка</h2></div><button className="icon-btn" type="button" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode('') }} aria-label="Затвори"><X size={18} /></button></div>
         <form onSubmit={(event) => void submitScannedProduct(event)}>
           <div className="modal-fields">
-            <Input label="Баркод / QR код" value={pendingProductCode} readOnly />
+            <Input label={pendingProductCode ? 'Баркод / QR код' : 'Баркод / QR код (по избор)'} name="barcode" value={pendingProductCode} onChange={(event) => setPendingProductCode(event.currentTarget.value)} readOnly={Boolean(pendingProductCode)} />
             <Input label="Име на продукта" name="name" maxLength={300} required autoFocus />
             <Input label="Категория" name="category" maxLength={120} required />
             <Input label="Продажна цена (EUR)" name="price" type="number" min="0" step="0.01" required />
-            <div className="invoice-note">SKU ще се генерира автоматично. Началната наличност е 0; след добавянето продуктът се записва в реда на тази доставка.</div>
+            <div className="invoice-note">SKU ще се генерира автоматично. Началната наличност е 0; продуктът ще се добави в тази доставка. Проверете и въведете цената на придобиване от документа.</div>
             {scannedProductError && <div className="notice notice-error" role="alert">{scannedProductError}</div>}
           </div>
           <div className="modal-actions"><button type="button" className="button button-outline" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode('') }}>Отказ</button><button type="submit" className="button button-primary" disabled={scannedProductBusy}>{scannedProductBusy ? 'Запазване…' : 'Запиши и добави'}</button></div>
@@ -1052,36 +1094,45 @@ function OrderLineProductPicker({ products, selectedId, onChange }: {
 }) {
   const [query, setQuery] = useState('')
   const term = query.trim().toLocaleLowerCase('bg-BG')
+  const searchTerms = term.split(/\s+/).filter(Boolean)
   const filteredProducts = products.filter((product) =>
-    [product.name, product.category, product.sku, product.barcode]
-      .some((value) => value?.toLocaleLowerCase('bg-BG').includes(term)),
+    searchTerms.every((searchTerm) =>
+      [product.name, product.category, product.sku, product.barcode]
+        .some((value) => value?.toLocaleLowerCase('bg-BG').includes(searchTerm)),
+    ),
   )
   const selectedProduct = products.find((product) => String(product.id) === selectedId)
-  const options = selectedProduct && !filteredProducts.includes(selectedProduct)
-    ? [selectedProduct, ...filteredProducts]
-    : filteredProducts
 
   return <div className="order-line-product-fields">
-    <label className="form-field"><span>Търси по име, категория или код</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Име, категория, SKU, баркод…" /></label>
+    <label className="form-field"><span>Търси по име, категория или код</span><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Напр. LED плафон или Аплик…" /></label>
     <label className="form-field"><span>Продукт</span><select required value={selectedId} onChange={(event) => onChange(event.target.value)}>
-      {options.map((product) => <option key={product.id} value={product.id}>{product.name}{product.category ? ` · ${product.category}` : ''} · ${product.barcode || product.sku} · ${product.stock} бр.</option>)}
+      {!selectedId && <option value="" disabled>Изберете продукт…</option>}
+      {selectedProduct && !filteredProducts.includes(selectedProduct) && <option value={selectedId} hidden>{selectedProduct.name} · {selectedProduct.sku}</option>}
+      {filteredProducts.map((product) => <option key={product.id} value={product.id}>{product.name}{product.category ? ` · ${product.category}` : ''} · ${product.barcode || product.sku} · {product.stock} бр.</option>)}
     </select></label>
-    {term && !filteredProducts.length && <span className="order-product-empty">Няма продукти, съвпадащи с „{query.trim()}“.</span>}
+    {term && !filteredProducts.length && <span className="order-product-empty">Няма съвпадащи продукти. Изчистете търсенето или добавете нов продукт.</span>}
   </div>
 }
 
-function OrderLines({ products, lines, setLines, maxRows, priceLabel, onScan, scanBusy, scanFeedback }: {
+function OrderLines({ products, lines, setLines, maxRows, priceLabel, onScan, onCreateProduct, isPurchase = false, scanBusy, scanFeedback }: {
   products: Product[]
   lines: LineDraft[]
   setLines: (lines: LineDraft[]) => void
   maxRows: number
   priceLabel: string
   onScan: (code: string) => void
+  onCreateProduct?: () => void
+  isPurchase?: boolean
   scanBusy: boolean
   scanFeedback: { message: string; error: boolean } | null
 }) {
   return <div className="order-lines">
-    <div className="order-lines-heading"><strong>Продукти ({lines.length}/{maxRows})</strong><button type="button" className="text-button" onClick={() => setLines([...lines, { product_id: String(products[0]?.id ?? ''), quantity: 1, unit_price: Number(products[0]?.price ?? 0) }])} disabled={lines.length >= maxRows || !products.length}><Plus size={13} /> Добави ред</button></div>
+    <div className="order-lines-heading"><strong>Продукти ({lines.length}/{maxRows})</strong><div className="order-line-actions">
+      {onCreateProduct && <button type="button" className="text-button" onClick={onCreateProduct} disabled={lines.length >= maxRows}><Plus size={13} /> Нов продукт</button>}
+      <button type="button" className="text-button" onClick={() => setLines([...lines, isPurchase
+        ? { product_id: '', quantity: 1, unit_price: 0 }
+        : { product_id: String(products[0]?.id ?? ''), quantity: 1, unit_price: Number(products[0]?.price ?? 0) }])} disabled={lines.length >= maxRows || (!products.length && !onCreateProduct)}><Plus size={13} /> Добави ред</button>
+    </div></div>
     <ProductCodeScanner label="Сканирай баркод или QR (или използвай скенер)" disabled={scanBusy} autoFocus onDetected={onScan} />
     {scanFeedback && <div className={`notice ${scanFeedback.error ? 'notice-error' : ''}`} role={scanFeedback.error ? 'alert' : 'status'}>{scanFeedback.message}</div>}
     {lines.map((line, index) => <div className="order-line" key={`${line.product_id}-${index}`}>
@@ -1093,7 +1144,7 @@ function OrderLines({ products, lines, setLines, maxRows, priceLabel, onScan, sc
       <label className="form-field"><span>{priceLabel}</span><input type="number" min="0" step="0.01" required value={line.unit_price} onChange={(event) => setLines(lines.map((item, row) => row === index ? { ...item, unit_price: Number(event.target.value) } : item))} /></label>
       <button type="button" className="remove-line" aria-label="Премахни ред" disabled={lines.length === 1} onClick={() => setLines(lines.filter((_, row) => row !== index))}><X size={14} /></button>
     </div>)}
-    {!lines.length && <span className="form-hint">{products.length ? 'Сканирайте код или добавете ред ръчно.' : 'Създайте продукт или сканирайте нов код, преди да създадете документа.'}</span>}
+    {!lines.length && <span className="form-hint">{products.length ? 'Добавете ред, потърсете продукт или сканирайте баркода.' : 'Създайте продукт или сканирайте нов баркод, преди да запишете документа.'}</span>}
   </div>
 }
 

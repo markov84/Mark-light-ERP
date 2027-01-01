@@ -281,7 +281,7 @@ test('stock transfer records are printable and scoped to the employee location',
   assert.ok(listedTransfer.received_at)
 })
 
-test('warehouse staff can register a barcode product and look it up without editing catalog items', async () => {
+test('warehouse staff can register barcode and manual products without setting initial stock', async () => {
   const warehouse = { token: 'warehouse-test', location: 2 }
   const barcode = 'QR-TEST-001'
   const created = await request('/api/products', {
@@ -291,6 +291,15 @@ test('warehouse staff can register a barcode product and look it up without edit
   })
   assert.equal(created.status, 201)
   assert.equal(created.body.barcode, barcode)
+
+  const manual = await request('/api/products', {
+    ...warehouse,
+    method: 'POST',
+    body: { name: 'Manual delivery product', category: 'Test', stock: 0, price: 8.5, barcode: '', sku: '' },
+  })
+  assert.equal(manual.status, 201)
+  assert.equal(manual.body.barcode, null)
+  assert.equal(manual.body.stock, 0)
 
   const exact = await request(`/api/products?code=${encodeURIComponent(barcode)}`, warehouse)
   assert.equal(exact.status, 200)
