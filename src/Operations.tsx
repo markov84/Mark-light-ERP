@@ -205,9 +205,11 @@ export default function Operations({
   const [inventoryLookupProductId, setInventoryLookupProductId] = useState('')
   const [scanFeedback, setScanFeedback] = useState<{ message: string; error: boolean } | null>(null)
   const [pendingProductCode, setPendingProductCode] = useState('')
+  const [catalogProductToAdd, setCatalogProductToAdd] = useState<Product | null>(null)
   const [scannedProductModal, setScannedProductModal] = useState(false)
   const [scannedProductBusy, setScannedProductBusy] = useState(false)
   const [scannedProductError, setScannedProductError] = useState('')
+  const [scannedProductMessage, setScannedProductMessage] = useState('')
   const [productScanBusy, setProductScanBusy] = useState(false)
   const [customerMode, setCustomerMode] = useState<CustomerMode>('anonymous')
   const [retailToComplete, setRetailToComplete] = useState<SalesOrder | null>(null)
@@ -644,15 +646,26 @@ export default function Operations({
 
   function addScannedProduct(product: Product) {
     const productId = String(product.id)
-    const existing = lines.find((line) => line.product_id === productId)
+    const existingIndex = lines.findIndex((line) => line.product_id === productId)
+    const existing = lines[existingIndex]
     if (!existing && lines.length >= maxOrderRows) {
       setScanFeedback({ message: `В един документ могат да има най-много ${maxOrderRows} реда.`, error: true })
       return false
     }
+    if (existing && existing.quantity >= 1000000) {
+      setScanFeedback({ message: 'Максималното количество в един ред е 1 000 000 броя.', error: true })
+      return false
+    }
+    const quantity = existing ? existing.quantity + 1 : 1
     setLines(existing
-      ? lines.map((line) => line.product_id === productId ? { ...line, quantity: line.quantity + 1 } : line)
+      ? lines.map((line, index) => index === existingIndex ? { ...line, quantity } : line)
       : [...lines, { product_id: productId, product_name: product.name, sku: product.sku, quantity: 1, unit_price: section === 'purchases' ? 0 : Number(product.price) }])
-    setScanFeedback({ message: `${product.name} е добавен към документа.`, error: false })
+    setScanFeedback({
+      message: section === 'purchases'
+        ? `${product.name} е намерен в каталога и добавен към доставката. Количество: ${quantity} бр.`
+        : `${product.name} е добавен към документа.`,
+      error: false,
+    })
     return true
   }
 
@@ -664,6 +677,19 @@ export default function Operations({
       const product = await findProductByCode(code)
       if (product) {
         cacheScannedProduct(product)
+        if (section === 'purchases' && canRegisterProducts) {
+          if (lines.length >= maxOrderRows) {
+            setScanFeedback({ message: `В един документ могат да има най-много ${maxOrderRows} реда.`, error: true })
+            return
+          }
+          setPendingProductCode('')
+          setCatalogProductToAdd(product)
+          setScannedProductError('')
+          setScannedProductMessage('Продуктът е намерен в каталога. Въведете количеството и доставната цена; няма да се създава дубликат.')
+          setScannedProductModal(true)
+          setScanFeedback({ message: `${product.name} е намерен в каталога. Попълнете количеството и доставната цена.`, error: false })
+          return
+        }
         addScannedProduct(product)
         return
       }
@@ -672,8 +698,10 @@ export default function Operations({
           setScanFeedback({ message: `В един документ могат да има най-много ${maxOrderRows} реда.`, error: true })
           return
         }
+        setCatalogProductToAdd(null)
         setPendingProductCode(code)
         setScannedProductError('')
+        setScannedProductMessage('')
         setScannedProductModal(true)
         setScanFeedback({ message: `Кодът „${code}“ е нов. Попълнете данните, за да го добавите към доставката.`, error: false })
         return
@@ -693,8 +721,49 @@ export default function Operations({
       return
     }
     setPendingProductCode('')
+    setCatalogProductToAdd(null)
     setScannedProductError('')
+    setScannedProductMessage('')
     setScannedProductModal(true)
+  }
+
+  async function scanPurchaseProductForForm(code: string) {
+    if (productScanBusy) return
+    setProductScanBusy(true)
+    setScannedProductError('')
+    setScannedProductMessage('')
+    try {
+      const product = await findProductByCode(code)
+      if (product) {
+        cacheScannedProduct(product)
+        setCatalogProductToAdd(product)
+        setPendingProductCode('')
+        setScannedProductMessage('Продуктът е намерен в каталога. Данните му ще се използват без създаване на дубликат.')
+      } else {
+        setCatalogProductToAdd(null)
+        setPendingProductCode(code)
+        setScannedProductMessage('Няма такъв продукт в каталога. Кодът е попълнен като баркод; въведете останалите данни.')
+      }
+    } catch (scanError) {
+      setScannedProductError(scanError instanceof Error ? scanError.message : 'Кодът не можа да бъде проверен в каталога.')
+    } finally {
+      setProductScanBusy(false)
+    }
+  }
+
+  function appendPurchaseProduct(product: Product, quantity: number, unitCost: number) {
+    if (lines.length >= maxOrderRows) {
+      setScannedProductError(`В един документ могат да има най-много ${maxOrderRows} реда.`)
+      return false
+    }
+    setLines((current) => [...current, {
+      product_id: String(product.id),
+      product_name: product.name,
+      sku: product.sku,
+      quantity,
+      unit_price: unitCost,
+    }])
+    return true
   }
 
   async function submitScannedProduct(event: React.FormEvent<HTMLFormElement>) {
@@ -713,16 +782,28 @@ export default function Operations({
       setScannedProductError('Въведете цена с до 2 знака след запетаята и обща стойност до 9 999 999 999,99 EUR.')
       return
     }
-    let submission: ReturnType<typeof readProductForm>
-    try {
-      submission = readProductForm(form, imageMaxMb)
-    } catch (error) {
-      setScannedProductError(error instanceof Error ? error.message : 'Проверете данните за продукта.')
-      return
+    let submission: ReturnType<typeof readProductForm> | null = null
+    if (!catalogProductToAdd) {
+      try {
+        submission = readProductForm(form, imageMaxMb)
+      } catch (error) {
+        setScannedProductError(error instanceof Error ? error.message : 'Проверете данните за продукта.')
+        return
+      }
     }
     setScannedProductBusy(true)
     setScannedProductError('')
+    setScannedProductMessage('')
     try {
+      if (catalogProductToAdd) {
+        if (!appendPurchaseProduct(catalogProductToAdd, quantity, unitCost)) return
+        setScannedProductModal(false)
+        setCatalogProductToAdd(null)
+        setPendingProductCode('')
+        setScanFeedback({ message: `${catalogProductToAdd.name} от каталога е добавен с ${quantity} бр.`, error: false })
+        return
+      }
+      if (!submission) throw new Error('Проверете данните за продукта.')
       await addProductImageToPayload(submission)
       const product = await requestJson<Product>('/api/products', {
         method: 'POST',
@@ -730,9 +811,7 @@ export default function Operations({
         body: JSON.stringify({ ...submission.body, stock: 0 }),
       })
       cacheScannedProduct(product)
-      setLines((current) => {
-        return [...current, { product_id: String(product.id), product_name: product.name, sku: product.sku, quantity, unit_price: unitCost }]
-      })
+      if (!appendPurchaseProduct(product, quantity, unitCost)) return
       setScannedProductModal(false)
       setPendingProductCode('')
       setScanFeedback({ message: `${product.name} е записан с ${quantity} бр. и добавен към доставката.`, error: false })
@@ -1002,18 +1081,31 @@ export default function Operations({
     </div>, document.body)}
     {scannedProductModal && <div className="modal-backdrop">
       <section className="modal product-modal" role="dialog" aria-modal="true" aria-labelledby="scanned-product-title">
-        <div className="modal-header"><div><span className="modal-kicker">НОВ ПРОДУКТ</span><h2 id="scanned-product-title">Добавяне на продукт към доставка</h2></div><button className="icon-btn" type="button" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode('') }} aria-label="Затвори"><X size={18} /></button></div>
+        <div className="modal-header"><div><span className="modal-kicker">{catalogProductToAdd ? 'ПРОДУКТ ОТ КАТАЛОГА' : 'НОВ ПРОДУКТ'}</span><h2 id="scanned-product-title">Добавяне на продукт към доставка</h2></div><button className="icon-btn" type="button" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode(''); setCatalogProductToAdd(null) }} aria-label="Затвори"><X size={18} /></button></div>
         <form onSubmit={(event) => void submitScannedProduct(event)}>
           <div className="modal-fields">
-            <ProductFormFields product={null} imageMaxMb={imageMaxMb} locations={locations} stockLocationId={locationId} forceZeroInitialStock initialBarcode={pendingProductCode}
-              additionalFields={<div className="field-row">
-                <Input label="Количество в тази доставка (бр.)" name="purchase_quantity" type="number" min="1" max="1000000" step="1" defaultValue="1" required />
-                <Input label="Цена на придобиване за брой (EUR)" name="purchase_unit_cost" type="number" min="0" max="9999999999.99" step="0.01" placeholder="Цена от документа" required />
-              </div>} />
-            <div className="invoice-note">SKU се генерира автоматично. Въведеното количество влиза в реда на доставката; наличността се увеличава едва след „Приеми доставка“.</div>
+            {!pendingProductCode && !catalogProductToAdd && <ProductCodeScanner label="Сканирай QR/баркод за търсене в каталога" disabled={productScanBusy || scannedProductBusy} autoFocus onDetected={(code) => void scanPurchaseProductForForm(code)} />}
+            {scannedProductMessage && <div className="notice" role="status">{scannedProductMessage}</div>}
+            {catalogProductToAdd
+              ? <>
+                <div className="scanned-catalog-product">
+                  <ProductImage className="product-thumb table-product-image" imageUrl={catalogProductToAdd.image_url} alt={catalogProductToAdd.name} />
+                  <div className="scanned-catalog-product-details">
+                    <strong>{catalogProductToAdd.name}</strong>
+                    <span>SKU: {catalogProductToAdd.sku || '—'} · Категория: {catalogProductToAdd.category || '—'}</span>
+                    <span>Баркод: {catalogProductToAdd.barcode || '—'}</span>
+                    <span>Продажна цена: {money(catalogProductToAdd.price)}</span>
+                    <span>Наличност в текущия обект: {catalogProductToAdd.locations?.find((location) => String(location.id) === locationId)?.stock ?? 0} бр. · общо: {catalogProductToAdd.stock} бр.</span>
+                  </div>
+                </div>
+                <PurchaseEntryFields />
+              </>
+              : <ProductFormFields product={null} imageMaxMb={imageMaxMb} locations={locations} stockLocationId={locationId} forceZeroInitialStock initialBarcode={pendingProductCode}
+                additionalFields={<PurchaseEntryFields />} />}
+            <div className="invoice-note">{catalogProductToAdd ? 'Използват се данните от продуктовия каталог; няма да се създаде дубликат.' : 'SKU се генерира автоматично, ако не въведете собствен.'} Въведеното количество влиза в реда на доставката; наличността се увеличава едва след „Приеми доставка“.</div>
             {scannedProductError && <div className="notice notice-error" role="alert">{scannedProductError}</div>}
           </div>
-          <div className="modal-actions"><button type="button" className="button button-outline" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode('') }}>Отказ</button><button type="submit" className="button button-primary" disabled={scannedProductBusy}>{scannedProductBusy ? 'Запазване…' : 'Запиши продукт и количество'}</button></div>
+          <div className="modal-actions"><button type="button" className="button button-outline" disabled={scannedProductBusy} onClick={() => { setScannedProductModal(false); setPendingProductCode(''); setCatalogProductToAdd(null) }}>Отказ</button><button type="submit" className="button button-primary" disabled={scannedProductBusy}>{scannedProductBusy ? 'Запазване…' : catalogProductToAdd ? 'Добави в доставката' : 'Запиши продукт и количество'}</button></div>
         </form>
       </section>
     </div>}
@@ -1235,6 +1327,13 @@ function OrderLines({ products, lines, setLines, maxRows, priceLabel, onScan, on
 
 function Input({ label, ...props }: React.InputHTMLAttributes<HTMLInputElement> & { label: string }) {
   return <label className="form-field"><span>{label}</span><input {...props} /></label>
+}
+
+function PurchaseEntryFields() {
+  return <div className="field-row">
+    <Input label="Количество в тази доставка (бр.)" name="purchase_quantity" type="number" min="1" max="1000000" step="1" defaultValue="1" required />
+    <Input label="Цена на придобиване за брой (EUR)" name="purchase_unit_cost" type="number" min="0" max="9999999999.99" step="0.01" placeholder="Цена от документа" required />
+  </div>
 }
 
 function Select({ label, options, ...props }: React.SelectHTMLAttributes<HTMLSelectElement> & { label: string; options: [string, string][] }) {
