@@ -55,6 +55,9 @@ class FakePool {
         }
         if (sql.includes('INSERT INTO purchase_orders')) return { rowCount: 1, rows: [{ id: 33, number: 'PO-2026-00033', supplier_id: values[0], status: 'ordered' }] }
         if (sql.includes('FROM purchase_orders WHERE id')) return purchaseForReceipt ? { rowCount: 1, rows: [purchaseForReceipt] } : { rowCount: 0, rows: [] }
+        if (sql.includes('SELECT id FROM suppliers WHERE id')) return Number(values[0]) === 1 ? { rowCount: 1, rows: [{ id: 1 }] } : { rowCount: 0, rows: [] }
+        if (sql.includes('UPDATE purchase_orders') && sql.includes('SET supplier_id')) return { rowCount: 1, rows: [] }
+        if (sql.includes('DELETE FROM purchase_order_items')) return { rowCount: 1, rows: [] }
         if (sql.includes('FROM purchase_order_items WHERE purchase_order_id')) return { rowCount: 1, rows: [{ product_id: 1, quantity: 2 }] }
         if (sql.includes("UPDATE purchase_orders SET status = 'received'")) return { rowCount: 1, rows: [{ id: 33, status: 'received' }] }
         if (sql.includes('INSERT INTO purchase_order_items')) return { rowCount: 1, rows: [] }
@@ -287,6 +290,62 @@ test('purchases reject quantities and costs outside the supported database preci
     const result = await request('/api/purchases', { supplier_id: 1, items })
     assert.equal(result.status, 400)
     assert.equal(queries.length, 0)
+  }
+})
+
+test('ordered and received purchases can be edited without losing stock history', async () => {
+  purchaseForReceipt = { id: 33, location_id: 2, order_number: 'PO-2026-00033', status: 'ordered' }
+  try {
+    queries = []
+    const result = await request('/api/purchases/33', {
+      supplier_id: 1,
+      expected_date: '2027-01-15',
+      notes: 'Променена дата',
+      items: [{ product_id: 1, quantity: 4, unit_cost: 3.25 }],
+    }, 'PUT')
+    assert.equal(result.status, 200)
+    assert.ok(queries.some((query) => query.sql.includes('UPDATE purchase_orders') && query.sql.includes('SET supplier_id')))
+    assert.ok(queries.some((query) => query.sql.includes('DELETE FROM purchase_order_items')))
+    assert.deepEqual(queries.find((query) => query.sql.includes('INSERT INTO purchase_order_items')).values, [33, 1, 4, 3.25])
+    assert.equal(queries.some((query) => query.sql.includes('UPDATE location_stock')), false)
+    assert.equal(queries.at(-1).sql, 'COMMIT')
+
+    testActor = { id: 2, role: 'warehouse', location_id: 1, central_location_id: 1 }
+    queries = []
+    const wrongLocation = await request('/api/purchases/33', {
+      supplier_id: 1,
+      items: [{ product_id: 1, quantity: 4, unit_cost: 3.25 }],
+    }, 'PUT')
+    assert.equal(wrongLocation.status, 403)
+    assert.equal(queries.some((query) => query.sql.includes('DELETE FROM purchase_order_items')), false)
+    assert.equal(queries.at(-1).sql, 'ROLLBACK')
+    testActor = { id: 1, role: 'admin', central_location_id: 1 }
+
+    purchaseForReceipt.status = 'received'
+    queries = []
+    const receivedEdit = await request('/api/purchases/33', {
+      supplier_id: 1,
+      items: [{ product_id: 1, quantity: 4, unit_cost: 3.25 }],
+    }, 'PUT')
+    assert.equal(receivedEdit.status, 200)
+    assert.deepEqual(queries.find((query) => query.sql.includes('UPDATE location_stock')).values, [2, 1, 2])
+    assert.ok(queries.some((query) => query.sql.includes('INSERT INTO stock_movements')))
+    assert.ok(queries.some((query) => query.sql.includes('DELETE FROM purchase_order_items')))
+    assert.equal(queries.at(-1).sql, 'COMMIT')
+
+    stockAvailable = false
+    queries = []
+    const unsafeDecrease = await request('/api/purchases/33', {
+      supplier_id: 1,
+      items: [{ product_id: 1, quantity: 1, unit_cost: 3.25 }],
+    }, 'PUT')
+    assert.equal(unsafeDecrease.status, 409)
+    assert.equal(queries.some((query) => query.sql.includes('DELETE FROM purchase_order_items')), false)
+    assert.equal(queries.at(-1).sql, 'ROLLBACK')
+  } finally {
+    purchaseForReceipt = null
+    stockAvailable = true
+    testActor = { id: 1, role: 'admin', central_location_id: 1 }
   }
 })
 

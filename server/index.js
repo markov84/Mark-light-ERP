@@ -267,6 +267,18 @@ function validOrderItems(items, priceField) {
     )
 }
 
+function validPurchaseItems(items) {
+  const maximumTotalCents = 999999999999
+  return validOrderItems(items, 'unit_cost') &&
+    items.every((item) =>
+      item.quantity <= 1000000 &&
+      item.unit_cost <= 9999999999.99 &&
+      Math.abs(item.unit_cost * 100 - Math.round(item.unit_cost * 100)) <= 0.000001 &&
+      Math.round(item.unit_cost * 100) <= Math.floor(maximumTotalCents / item.quantity),
+    ) &&
+    items.reduce((totalCents, item) => totalCents + Math.round(item.unit_cost * 100) * item.quantity, 0) <= maximumTotalCents
+}
+
 function databaseError(response, error, fallback) {
   if (error instanceof HttpError || error instanceof LocationInventoryError) return response.status(error.status).json({ error: error.message })
   if (error.code === '23503') return response.status(400).json({ error: 'Избраният клиент, доставчик или продукт не съществува.' })
@@ -1193,7 +1205,7 @@ app.get('/api/purchases', async (request, response) => {
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
   try {
     const result = await pool.query(
-      `SELECT po.id, po.order_number AS number, po.supplier_id, s.name AS supplier_name, po.status,
+      `SELECT po.id, po.order_number AS number, po.supplier_id, s.name AS supplier_name, s.company_name AS supplier_company_name, po.status,
               po.order_date::text, po.expected_date::text, po.received_at::text, po.total, po.notes, po.location_id, l.name AS location_name,
               COALESCE((
                 SELECT json_agg(json_build_object(
@@ -1227,11 +1239,8 @@ app.get('/api/purchases', async (request, response) => {
 app.post('/api/purchases', async (request, response) => {
   const { supplier_id, expected_date, notes, items, documents } = request.body ?? {}
   if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
-  if (!validId(supplier_id) || !validDate(expected_date) || !validOrderItems(items, 'unit_cost') ||
-      items.some((item) => item.quantity > 1000000 || item.unit_cost > 9999999999.99 ||
-        Math.abs(item.unit_cost * 100 - Math.round(item.unit_cost * 100)) > 0.000001 ||
-        Math.round(item.unit_cost * 100) > Math.floor(999999999999 / item.quantity)) ||
-      items.reduce((totalCents, item) => totalCents + Math.round(item.unit_cost * 100) * item.quantity, 0) > 999999999999) {
+  if (!validId(supplier_id) || !validDate(expected_date) ||
+      (notes != null && (typeof notes !== 'string' || notes.length > 3000)) || !validPurchaseItems(items)) {
     return response.status(400).json({ error: 'Изберете доставчик и добавете поне един продукт с валидно количество и цена.' })
   }
   const uploadedDocuments = []
@@ -1277,6 +1286,104 @@ app.post('/api/purchases', async (request, response) => {
   } catch (error) {
     await Promise.all(uploadedDocuments.map((document) => removeStoredPurchaseDocument(document.storageKey)))
     return databaseError(response, error, 'Поръчката към доставчик не беше записана.')
+  }
+})
+
+app.put('/api/purchases/:id', async (request, response) => {
+  const purchaseId = Number(request.params.id)
+  const { supplier_id, expected_date, notes, items, documents } = request.body ?? {}
+  if (!pool) return response.status(503).json({ error: 'DATABASE_URL не е конфигуриран.' })
+  if (!validId(purchaseId) || !validId(supplier_id) || !validDate(expected_date) ||
+      (notes != null && (typeof notes !== 'string' || notes.length > 3000)) || !validPurchaseItems(items)) {
+    return response.status(400).json({ error: 'Проверете доставчика, датата, бележките, количествата и цените.' })
+  }
+  const uploadedDocuments = []
+  try {
+    for (const document of parsePurchaseDocuments(documents)) {
+      uploadedDocuments.push({
+        fileName: document.fileName,
+        contentType: document.contentType,
+        storageKey: await storePurchaseDocument(document),
+      })
+    }
+    const updated = await transaction(async (client) => {
+      const found = await client.query(
+        'SELECT id, order_number, status, location_id FROM purchase_orders WHERE id = $1 FOR UPDATE',
+        [purchaseId],
+      )
+      if (!found.rowCount) throw new HttpError(404, 'Доставката не съществува.')
+      const order = found.rows[0]
+      if (!['ordered', 'received'].includes(order.status)) throw new HttpError(409, 'Отказана доставка не може да се редактира.')
+      if (request.locationScope !== null && Number(order.location_id) !== request.locationScope) {
+        throw new HttpError(403, 'Нямате право да редактирате доставка в този обект.')
+      }
+      const supplier = await client.query('SELECT id FROM suppliers WHERE id = $1', [supplier_id])
+      if (!supplier.rowCount) throw new HttpError(404, 'Доставчикът не съществува.')
+      if (order.status === 'received') {
+        if (!validId(order.location_id)) throw new HttpError(409, 'Приетата доставка няма определен обект за наличността.')
+        const previousItems = await client.query(
+          'SELECT product_id, SUM(quantity)::bigint AS quantity FROM purchase_order_items WHERE purchase_order_id = $1 GROUP BY product_id',
+          [purchaseId],
+        )
+        const previousQuantities = new Map(previousItems.rows.map((item) => [Number(item.product_id), Number(item.quantity)]))
+        const updatedQuantities = new Map()
+        for (const item of items) {
+          updatedQuantities.set(Number(item.product_id), (updatedQuantities.get(Number(item.product_id)) || 0) + item.quantity)
+        }
+        const productIds = [...new Set([...previousQuantities.keys(), ...updatedQuantities.keys()])].sort((a, b) => a - b)
+        for (const productId of productIds) {
+          const change = (updatedQuantities.get(productId) || 0) - (previousQuantities.get(productId) || 0)
+          if (change) {
+            await adjustLocationStock(client, {
+              actor: request.erpUser,
+              productId,
+              locationId: order.location_id,
+              change,
+              reason: 'Корекция на приета доставка',
+              reference: order.order_number,
+            })
+          }
+        }
+      }
+
+      await client.query(
+        `UPDATE purchase_orders
+         SET supplier_id = $2, expected_date = $3, notes = NULLIF($4, ''), updated_at = now()
+         WHERE id = $1`,
+        [purchaseId, supplier_id, expected_date || null, notes?.trim() || ''],
+      )
+      await client.query('DELETE FROM purchase_order_items WHERE purchase_order_id = $1', [purchaseId])
+      for (const item of items) {
+        await client.query(
+          'INSERT INTO purchase_order_items (purchase_order_id, product_id, quantity, unit_cost) VALUES ($1, $2, $3, $4)',
+          [purchaseId, item.product_id, item.quantity, item.unit_cost],
+        )
+      }
+      const total = await client.query(
+        'UPDATE purchase_orders SET total = (SELECT COALESCE(SUM(line_total), 0) FROM purchase_order_items WHERE purchase_order_id = $1) WHERE id = $1 RETURNING total',
+        [purchaseId],
+      )
+      if (uploadedDocuments.length) {
+        const existingDocuments = await client.query(
+          'SELECT count(*)::int AS count FROM purchase_order_documents WHERE purchase_order_id = $1',
+          [purchaseId],
+        )
+        if (existingDocuments.rows[0].count + uploadedDocuments.length > 20) {
+          throw new HttpError(400, 'Към една доставка могат да се прикачат до 20 снимки общо.')
+        }
+      }
+      for (const document of uploadedDocuments) {
+        await client.query(
+          'INSERT INTO purchase_order_documents (purchase_order_id, file_name, content_type, storage_key) VALUES ($1, $2, $3, $4)',
+          [purchaseId, document.fileName, document.contentType, document.storageKey],
+        )
+      }
+      return { id: purchaseId, number: order.order_number, status: order.status, total: total.rows[0].total }
+    })
+    return response.json(updated)
+  } catch (error) {
+    await Promise.all(uploadedDocuments.map((document) => removeStoredPurchaseDocument(document.storageKey)))
+    return databaseError(response, error, 'Доставката не беше редактирана.')
   }
 })
 
